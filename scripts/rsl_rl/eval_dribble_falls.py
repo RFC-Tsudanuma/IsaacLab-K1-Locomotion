@@ -52,6 +52,8 @@ parser.add_argument("--loc_delay_ms", type=float, default=None,
 parser.add_argument("--joint_vel_limit", choices=["train", "urdf", "none"], default="train",
                     help="PhysX の関節速度の上限: train = 学習と同じランダム化、urdf = URDF の値 (股ピッチ 7.1、膝 12.5 rad/s)、"
                          "none = 全関節 1000 rad/s (MuJoCo と同じく実質なし)")
+parser.add_argument("--action_delay_steps", type=int, default=None,
+                    help="行動の遅れを全アクチュエーターで固定する [物理ステップ = 5 ms] (既定: 学習と同じ 2〜7 のランダム化)")
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 args_cli.headless = True
@@ -91,6 +93,7 @@ def main():
     env_cfg.curriculum.dribble_target_range.params["error_threshold"] = [-1.0] * len(stages)  # 進級させない
     env_cfg.curriculum.dribble_target_range.params["prev_level_mix_prob"] = 0.0  # 前のレベルを混ぜない
     env_cfg.commands.dribble_target.random_polyline_prob = args_cli.polyline_prob
+    env_cfg.commands.dribble_target.generated_path_prob = 0.0  # 2026-11-04: 評価はレベルの形 (生成した軌道は使わない)
     if args_cli.no_replan:
         env_cfg.events.replan_dribble_path = None
     if args_cli.ball_delay_mode is not None:
@@ -111,6 +114,9 @@ def main():
         if vel_ev is None:
             raise ValueError("randomize_joint_velocity_limits が cfg にない")
         vel_ev.params["limit_ranges"] = {".*": (1000.0, 1000.0)}
+    if args_cli.action_delay_steps is not None:
+        for act in env_cfg.scene.robot.actuators.values():
+            act.min_delay = act.max_delay = args_cli.action_delay_steps
     # 報酬のフェードイン・gait_phase の閾値は学習の最後の状態 (フェード済み) にする
     for term in vars(env_cfg.curriculum).values():
         p = getattr(term, "params", None)

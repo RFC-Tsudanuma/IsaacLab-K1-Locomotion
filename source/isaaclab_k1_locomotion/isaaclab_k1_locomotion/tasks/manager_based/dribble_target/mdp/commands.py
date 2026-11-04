@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 from collections.abc import Sequence
 from dataclasses import MISSING
 from typing import TYPE_CHECKING
@@ -1268,6 +1269,68 @@ def waypoint_passed(
     return reached, crossed
 
 
+# ---------------------------------------------------------------------------
+# 2026-11-04: 曲率と参照速度の方式 (dense_path)。経路を等間隔の点列にし、ボールから経路に沿って lookahead 先の点を
+# 目標にする (Pure Pursuit)。参照速度は経路の曲率から決める (mdp/trajectory_generator.py と同じ式)。
+# ---------------------------------------------------------------------------
+
+
+def densify_polyline(points: torch.Tensor, count: torch.Tensor, spacing: float, max_points: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """始点を含む折れ線 (n, K, 2、count 個目以降は最後の点の繰り返し) を、弧長 spacing ごとの点列にする。
+
+    戻り値は (点 (n, max_points, 2), 点の数 (n,))。最後の点は折れ線の終点。点の数より後ろは終点で埋める。
+    """
+    seg = points[:, 1:] - points[:, :-1]
+    length = torch.norm(seg, dim=2) * (torch.arange(seg.shape[1], device=points.device).unsqueeze(0) < (count - 1).unsqueeze(1))
+    cum = torch.cat([torch.zeros_like(length[:, :1]), torch.cumsum(length, 1)], 1)  # (n, K)
+    total = cum[:, -1:]
+    s = (torch.arange(max_points, device=points.device, dtype=points.dtype) * spacing).unsqueeze(0).expand(len(points), -1)
+    s = torch.minimum(s, total)
+    idx = (torch.searchsorted(cum.contiguous(), s.contiguous(), right=True) - 1).clamp(0, seg.shape[1] - 1)
+    frac = (s - torch.gather(cum, 1, idx)) / torch.gather(length, 1, idx).clamp(min=1e-6)
+    base = torch.gather(points, 1, idx.unsqueeze(2).expand(-1, -1, 2))
+    step = torch.gather(seg, 1, idx.unsqueeze(2).expand(-1, -1, 2))
+    out = base + frac.clamp(0.0, 1.0).unsqueeze(2) * step
+    n_pts = (torch.ceil(total.squeeze(1) / spacing - 1e-6).long() + 1).clamp(2, max_points)
+    end = torch.gather(points, 1, (count - 1).clamp(min=0).view(-1, 1, 1).expand(-1, 1, 2))
+    tail = torch.arange(max_points, device=points.device).unsqueeze(0) >= (n_pts - 1).unsqueeze(1)
+    return torch.where(tail.unsqueeze(2), end, out), n_pts
+
+
+def limit_accel_torch(v_cap: torch.Tensor, ds: float, a_acc: float, a_dec: float) -> torch.Tensor:
+    """trajectory_generator.limit_accel の torch 版 ((n, M)、最後の軸が弧長)。"""
+    w = v_cap.double() ** 2
+    i = torch.arange(w.shape[1], device=w.device, dtype=w.dtype).unsqueeze(0)
+    w = torch.minimum(w, 2 * a_acc * ds * i + torch.cummin(w - 2 * a_acc * ds * i, dim=1).values)
+    r = w.flip(1)
+    r = torch.minimum(r, 2 * a_dec * ds * i + torch.cummin(r - 2 * a_dec * ds * i, dim=1).values)
+    return torch.sqrt(r.flip(1).clamp(min=0.0)).to(v_cap.dtype)
+
+
+def path_speed_profile(points: torch.Tensor, n_pts: torch.Tensor, spacing: float, params: dict) -> tuple[torch.Tensor, torch.Tensor]:
+    """等間隔の点列 (n, M, 2) の参照速度 (n, M) と、終点までの時間 (n,) を返す。
+
+    trajectory_generator と同じ式: 前方 lookahead_m の最大 |κ| から v = min(v_max, sqrt(a_lat_max / |κ|))、
+    始点と終点で 0、加速度 a_acc・減速度 a_dec の台形。曲率は点ごとの向きの変化 ÷ spacing (折れ線の角では大きくなる)。
+    """
+    n, m = points.shape[:2]
+    d = points[:, 1:] - points[:, :-1]
+    head = torch.atan2(d[..., 1], d[..., 0])
+    dth = torch.atan2(torch.sin(head[:, 1:] - head[:, :-1]), torch.cos(head[:, 1:] - head[:, :-1]))
+    idx = torch.arange(m, device=points.device).unsqueeze(0)
+    kappa = torch.zeros(n, m, device=points.device)
+    kappa[:, 1:-1] = dth.abs() / spacing
+    kappa = kappa * (idx < (n_pts - 1).unsqueeze(1))
+    w = max(int(round(params["lookahead_m"] / spacing)), 1)
+    look = torch.nn.functional.pad(kappa, (0, w)).unfold(1, w + 1, 1).max(dim=2).values
+    v = torch.clamp(torch.sqrt(params["a_lat_max"] / look.clamp(min=1e-6)), max=params["v_max"])
+    v = torch.where((idx == 0) | (idx >= (n_pts - 1).unsqueeze(1)), torch.zeros_like(v), v)
+    v = limit_accel_torch(v, spacing, params["a_acc"], params["a_dec"])
+    vm = (0.5 * (v[:, 1:] + v[:, :-1])).clamp(min=1e-3)
+    seg_t = spacing / vm * (idx[:, 1:] < n_pts.unsqueeze(1))
+    return v, seg_t.sum(1)
+
+
 class WaypointPose2dCommand(CommandTerm):
     """ボールをウェイポイント列に沿って運ばせるコマンド (ワールド座標の点列)。
 
@@ -1322,6 +1385,40 @@ class WaypointPose2dCommand(CommandTerm):
         self.time_limit_s = torch.full((n,), float(cfg.time_limit_min_s), device=dev)
         self.metrics["ball_target_distance"] = torch.zeros(n, device=dev)
         self.metrics["waypoint_index"] = torch.zeros(n, device=dev)
+        # 2026-11-04: 曲率と参照速度の方式 (cfg.dense_path)。経路は spacing ごとの点列 path_w、参照速度 path_v、
+        # 停止時間 path_hold。progress = ボールに一番近い点 (前向きにだけ進む)、carrot = 目標の点 (progress + lookahead、
+        # 未解除の停止点より先には行かない)。目標の点は waypoints_w[:, 0] に入れ、pos_command_w はそれを返す。
+        self.env_generated = torch.zeros(n, dtype=torch.bool, device=dev)  # 生成した軌道 (プール) のエピソード
+        if cfg.dense_path:
+            m = cfg.dense_max_points
+            self.path_w = torch.zeros(n, m, 2, device=dev)
+            self.path_v = torch.zeros(n, m, device=dev)
+            self.path_hold = torch.zeros(n, m, device=dev)
+            self.path_n = torch.full((n,), 2, dtype=torch.long, device=dev)
+            self.progress = torch.zeros(n, dtype=torch.long, device=dev)
+            self.carrot = torch.zeros(n, dtype=torch.long, device=dev)
+            self.stop_idx = torch.full((n,), m, dtype=torch.long, device=dev)  # 次の未解除の停止点 (無ければ m)
+            self.stop_timer = torch.zeros(n, device=dev)
+            self.v_ref = torch.zeros(n, device=dev)  # 観測: 目標の点の参照速度
+            self.v_ref_ball = torch.zeros(n, device=dev)  # 報酬: ボールの位置の参照速度
+            self.path_tangent = torch.zeros(n, 2, device=dev)  # 報酬: ボールの位置の経路の向き
+            self.speed_params = self._speed_params()
+            self.pool = None
+            if cfg.generated_path_prob > 0.0:
+                from .trajectory_generator import TrajectoryGeneratorCfg, generate_pool
+
+                gcfg = TrajectoryGeneratorCfg(**{**cfg.generator_params, "waypoint_spacing": cfg.dense_spacing})
+                pool = generate_pool(gcfg, cfg.generator_pool_size, m, seed=cfg.generator_pool_seed,
+                                     cache_dir=os.path.expanduser(cfg.generator_pool_cache_dir) if cfg.generator_pool_cache_dir else None)
+                self.pool = {k: torch.as_tensor(v, device=dev) for k, v in pool.items()}
+            self.metrics["v_ref"] = torch.zeros(n, device=dev)
+            self.metrics["path_progress"] = torch.zeros(n, device=dev)
+
+    def _speed_params(self) -> dict:
+        from .trajectory_generator import TrajectoryGeneratorCfg
+
+        g = TrajectoryGeneratorCfg(**self.cfg.generator_params)
+        return {"v_max": g.v_max, "a_lat_max": g.a_lat_max, "a_acc": g.a_acc, "a_dec": g.a_dec, "lookahead_m": g.lookahead_m}
 
     def __str__(self) -> str:
         return (
@@ -1347,6 +1444,8 @@ class WaypointPose2dCommand(CommandTerm):
 
     @property
     def is_final_waypoint(self) -> torch.Tensor:
+        if self.cfg.dense_path:  # 目標の点が終点に着いた (未解除の停止点があれば着かない)
+            return self.carrot >= self.path_n - 1
         return self.waypoint_index >= self.num_waypoints - 1
 
     @property
@@ -1451,19 +1550,117 @@ class WaypointPose2dCommand(CommandTerm):
         self.start_w[env_ids] = start_all
         self.last_advance_step[env_ids] = -(10**9)
         self.last_replan_step[env_ids] = -(10**9)
+        if self.cfg.dense_path:
+            self._resample_dense(env_ids, wps_all - start_all.unsqueeze(1), cnt_all, start_all)
+
+    def _resample_dense(self, env_ids: torch.Tensor, rel: torch.Tensor, cnt: torch.Tensor, start: torch.Tensor):
+        """dense_path: レベルの形の折れ線を等間隔の点列にして参照速度を付ける。generated_path_prob の割合はプールの軌道にする。"""
+        cfg, dev = self.cfg, self.device
+        m, sp, k = cfg.dense_max_points, cfg.dense_spacing, len(env_ids)
+        poly = torch.cat([torch.zeros_like(rel[:, :1]), rel], 1)  # 始点 (0, 0) を先頭に
+        pts, n_pts = densify_polyline(poly, cnt + 1, sp, m)
+        v, _ = path_speed_profile(pts, n_pts, sp, self.speed_params)
+        hold = torch.zeros(k, m, device=dev)
+        gen = torch.zeros(k, dtype=torch.bool, device=dev)
+        if self.pool is not None:
+            gen = torch.rand(k, device=dev) < cfg.generated_path_prob
+            g = torch.nonzero(gen).flatten()
+            if len(g) > 0:
+                j = torch.randint(0, len(self.pool["count"]), (len(g),), device=dev)
+                gp = self.pool["points"][j]
+                # 左右をランダムに反転し、omni_prob の割合で進行方向を全方位にする (レベルの形と同じ)
+                sign = torch.where(torch.rand(len(g), 1, device=dev) < 0.5, -1.0, 1.0)
+                gp = torch.stack([gp[..., 0], gp[..., 1] * sign], 2)
+                psi = torch.where(
+                    torch.rand(len(g), device=dev) < cfg.omni_prob,
+                    torch.empty(len(g), device=dev).uniform_(-math.pi, math.pi),
+                    torch.zeros(len(g), device=dev),
+                ).view(-1, 1)
+                c, s_ = torch.cos(psi), torch.sin(psi)
+                pts[g] = torch.stack([c * gp[..., 0] - s_ * gp[..., 1], s_ * gp[..., 0] + c * gp[..., 1]], 2)
+                v[g] = self.pool["speeds"][j]
+                hold[g] = self.pool["hold_s"][j]
+                n_pts[g] = self.pool["count"][j]
+                # 制限時間 = 参照速度どおりの時間 × scale + margin (上限 generated_time_limit_max_s)
+                ids_g = env_ids[g]
+                self.time_limit_s[ids_g] = (self.pool["time_s"][j] * cfg.generated_time_limit_scale + cfg.time_limit_margin_s).clamp(
+                    max=cfg.generated_time_limit_max_s
+                )
+                self.path_length_m[ids_g] = torch.norm(gp[:, 1:] - gp[:, :-1], dim=2).sum(1)
+        self.env_generated[env_ids] = gen
+        self.env_polyline[env_ids] = self.env_polyline[env_ids] | gen  # 進級の判定に数えない
+        self.path_w[env_ids] = pts + start.unsqueeze(1)
+        self.path_v[env_ids] = v
+        self.path_hold[env_ids] = hold
+        self.path_n[env_ids] = n_pts
+        self.progress[env_ids] = 0
+        self.stop_timer[env_ids] = 0.0
+        has = hold > 0.0
+        self.stop_idx[env_ids] = torch.where(has.any(1), has.float().argmax(1), torch.full_like(n_pts, m))
+        self._dense_targets(env_ids)
+
+    def _dense_targets(self, ids: torch.Tensor):
+        """dense_path: progress と停止点から、目標の点・参照速度・経路の向きを決める。"""
+        cfg = self.cfg
+        last = self.path_n[ids] - 1
+        ahead = int(round(cfg.lookahead_m / cfg.dense_spacing))
+        p = self.progress[ids]
+        carrot = torch.minimum(torch.minimum(p + ahead, last), self.stop_idx[ids])
+        self.carrot[ids] = carrot
+        self.v_ref[ids] = self.path_v[ids, carrot]
+        # ボールの位置の参照速度。停止点の stop_radius 以内では 0 (止めて待つ)
+        near_stop = (self.stop_idx[ids] < self.path_n[ids]) & ((self.stop_idx[ids] - p).float() * cfg.dense_spacing < cfg.stop_radius)
+        self.v_ref_ball[ids] = torch.where(near_stop, torch.zeros_like(carrot, dtype=torch.float), self.path_v[ids, p])
+        a = torch.minimum(p, last - 1)
+        t = self.path_w[ids, a + 1] - self.path_w[ids, a]
+        self.path_tangent[ids] = t / torch.norm(t, dim=1, keepdim=True).clamp(min=1e-6)
+        self.waypoints_w[ids, 0, :2] = self.path_w[ids, carrot]
+        self.num_waypoints[ids] = 1
+        self.waypoint_index[ids] = 0
+
+    def _dense_step(self):
+        """dense_path の毎ステップの更新: ボールに一番近い点 (前向きに progress_search_m まで探す)、停止の解除、目標の点。"""
+        cfg, n, m = self.cfg, self.num_envs, self.cfg.dense_max_points
+        ar = torch.arange(n, device=self.device)
+        ball_xy = self._tracked_xy()
+        span = int(round(cfg.progress_search_m / cfg.dense_spacing))
+        cand = self.progress.unsqueeze(1) + torch.arange(span + 1, device=self.device).unsqueeze(0)
+        cand = torch.minimum(cand, torch.minimum(self.path_n - 1, self.stop_idx).unsqueeze(1))  # 未解除の停止点は越えない
+        dist = torch.norm(self.path_w[ar.unsqueeze(1), cand] - ball_xy.unsqueeze(1), dim=2)
+        self.progress = cand[ar, dist.argmin(1)]
+        # 停止: ボールが停止点から stop_radius 以内で、速さ stop_speed 未満の状態が path_hold 秒続いたら解除
+        pending = self.stop_idx < self.path_n
+        si = self.stop_idx.clamp(max=m - 1)
+        name = cfg.tracked_asset_name
+        speed = (self._env.scene[name].data.root_lin_vel_w[:, :2].norm(dim=1) if name in self._env.scene.keys()
+                 else torch.zeros(n, device=self.device))
+        ok = pending & (torch.norm(ball_xy - self.path_w[ar, si], dim=1) < cfg.stop_radius) & (speed < cfg.stop_speed)
+        self.stop_timer = torch.where(ok, self.stop_timer + self._env.step_dt, torch.zeros_like(self.stop_timer))
+        release = ok & (self.stop_timer >= self.path_hold[ar, si])
+        if release.any():
+            later = (torch.arange(m, device=self.device).unsqueeze(0) > self.stop_idx.unsqueeze(1)) & (self.path_hold > 0.0)
+            nxt = torch.where(later.any(1), later.float().argmax(1), torch.full_like(self.stop_idx, m))
+            self.stop_idx = torch.where(release, nxt, self.stop_idx)
+            self.stop_timer = torch.where(release, torch.zeros_like(self.stop_timer), self.stop_timer)
+        self._dense_targets(ar)
+        self.metrics["v_ref"] = self.v_ref.clone()
+        self.metrics["path_progress"] = self.progress.float() / (self.path_n - 1).clamp(min=1).float()
 
     def _update_command(self):
-        # 通過判定 (最終ウェイポイントでは進まない)
-        reached, crossed = waypoint_passed(
-            self._tracked_xy(), self.pos_command_w[:, :2], self.prev_point_w, self.cfg.waypoint_reach_radius,
-            self.cfg.pass_line_max_distance,
-        )
-        advance = (reached | crossed) & ~self.is_final_waypoint
-        if advance.any():
-            self.pass_count["reached"] += int((advance & reached).sum())
-            self.pass_count["crossed"] += int((advance & ~reached).sum())
-            self.waypoint_index = torch.where(advance, self.waypoint_index + 1, self.waypoint_index)
-            self.last_advance_step[advance] = int(self._env.common_step_counter)
+        if self.cfg.dense_path:
+            self._dense_step()
+        else:
+            # 通過判定 (最終ウェイポイントでは進まない)
+            reached, crossed = waypoint_passed(
+                self._tracked_xy(), self.pos_command_w[:, :2], self.prev_point_w, self.cfg.waypoint_reach_radius,
+                self.cfg.pass_line_max_distance,
+            )
+            advance = (reached | crossed) & ~self.is_final_waypoint
+            if advance.any():
+                self.pass_count["reached"] += int((advance & reached).sum())
+                self.pass_count["crossed"] += int((advance & ~reached).sum())
+                self.waypoint_index = torch.where(advance, self.waypoint_index + 1, self.waypoint_index)
+                self.last_advance_step[advance] = int(self._env.common_step_counter)
         target_vec = self.pos_command_w - self.robot.data.root_pos_w
         self.pos_command_b[:] = math_utils.quat_apply_inverse(
             math_utils.yaw_quat(self.robot.data.root_quat_w), target_vec
@@ -1479,7 +1676,7 @@ class WaypointPose2dCommand(CommandTerm):
         向きは左右ランダム) で、各点の「入ってきた区間」に垂直な向き (迂回路のように残りがまとめて横に動く)。
         最終目標は動かさない。制限時間はエピソードの開始時のまま。
         """
-        if len(env_ids) == 0:
+        if len(env_ids) == 0 or self.cfg.dense_path:  # dense_path では経路の引き直しはまだ入れていない
             return
         # (1)(2) 通過済みの点を落とし、始点を今のボール位置にする
         k_all = self.waypoints_w.shape[1]
@@ -1587,6 +1784,50 @@ class WaypointPose2dCommandCfg(CommandTermCfg):
 
     z_amplitude: float = 1.0
     """z_shape: 1/3・2/3 点を横にずらす量 [m]。"""
+
+    # ---- 2026-11-04: 曲率と参照速度の方式 ----
+
+    dense_path: bool = False
+    """True: 経路を dense_spacing ごとの点列にし、ボールから経路に沿って lookahead_m 先の点を目標にする (Pure Pursuit)。
+    参照速度 (v_ref、v_ref_ball) も作る。ウェイポイントの通過判定と経路の引き直しは使わない。"""
+
+    dense_spacing: float = 0.1
+    """点列の間隔 [m]。"""
+
+    dense_max_points: int = 640
+    """点列の点の数の上限 (0.1m 間隔で 64m)。"""
+
+    lookahead_m: float = 0.7
+    """目標の点 = ボールに一番近い点から経路に沿ってこの距離 [m] 先。"""
+
+    progress_search_m: float = 2.0
+    """ボールに一番近い点を、今の点から前向きにこの距離 [m] まで探す (ループで別の場所に飛ばないように)。"""
+
+    stop_radius: float = 0.3
+    """停止点: ボールがこの距離 [m] 以内で"""
+
+    stop_speed: float = 0.1
+    """速さこの値 [m/s] 未満の状態が停止時間続いたら、停止を解除して先へ進む。"""
+
+    generated_path_prob: float = 0.0
+    """エピソードを trajectory_generator の軌道 (プール) にする割合。0 ならプールを作らない (評価はレベルの形のまま)。"""
+
+    generator_params: dict = {}
+    """TrajectoryGeneratorCfg の上書き (waypoint_spacing は dense_spacing を使う)。参照速度の式 (v_max, a_lat_max,
+    a_acc, a_dec, lookahead_m) はレベルの形の点列にも同じものを使う。"""
+
+    generator_pool_size: int = 20000
+
+    generator_pool_seed: int = 0
+
+    generator_pool_cache_dir: str | None = "~/.cache/isaaclab_k1_locomotion"
+    """プールの保存先 (cfg・本数・seed が同じなら読み直す)。None で保存しない。"""
+
+    generated_time_limit_scale: float = 1.3
+    """生成した軌道の制限時間 = 参照速度どおりの時間 × この値 + time_limit_margin_s。"""
+
+    generated_time_limit_max_s: float = 90.0
+    """生成した軌道の制限時間の上限。環境の episode_length_s はこれ以上にしておくこと。"""
 
     goal_visualizer_cfg: VisualizationMarkersCfg = VisualizationMarkersCfg(
         prim_path="/Visuals/Command/dribble_target",

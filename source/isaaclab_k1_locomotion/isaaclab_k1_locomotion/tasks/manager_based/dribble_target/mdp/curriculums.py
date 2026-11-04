@@ -887,7 +887,7 @@ class dribble_target_range_curriculum(ManagerTermBase):
 
     * L{k}_success / L{k}_fall / L{k}_timeout: レベル k のエピソードの成功率・転倒率・time_out の割合
       (エピソードごとに重み log_episode_weight の EMA。time_out の割合は制限時間が足りているかを見るため)。
-      一度もエピソードが無いレベルは出さない
+      一度もエピソードが無いレベルは出さない。L0 は生成した軌道のエピソード (2026-11-04、dense_path)
     * fall_{replan,corner,overshoot,other}: 終わったエピソードのうち、その状況で転倒したものの割合 (4 つの和 = 転倒率)。
       判定はリセット前の状態 (この関数はリセットの最初に呼ばれる) で、優先順は replan > corner > overshoot > other:
         - replan:    経路の引き直しから recent_window_s 秒以内
@@ -980,6 +980,10 @@ class dribble_target_range_curriculum(ManagerTermBase):
                 fall = tm.get_term(fall_term_name)[finished]
                 timeout = tm.get_term(timeout_term_name)[finished]
                 lv = cmd.env_level[finished]
+                # 2026-11-04: 生成した軌道 (dense_path のプール) のエピソードは L0 として別に集計する (レベルの形ではないため)
+                gen = getattr(cmd, "env_generated", None)
+                if gen is not None:
+                    lv = torch.where(gen[finished], torch.full_like(lv, -1), lv)
                 # 進級判定: 今のレベルの、混合でも折れ線でもないエピソード
                 gate = (lv == self.level) & ~cmd.env_mixed[finished] & ~cmd.env_polyline[finished]
                 k = int(gate.sum())

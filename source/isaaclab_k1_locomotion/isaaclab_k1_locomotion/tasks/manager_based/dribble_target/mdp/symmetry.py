@@ -155,6 +155,7 @@ _KIND_TRANSFORMS = {
     # (入れ替え先は _SWAP_PARTNER_KIND で決まる。項をまたぐ置換)。
     "foot_l": (None, (1.0, -1.0)),
     "foot_r": (None, (1.0, -1.0)),
+    "scalar": (None, None),                     # 左右反転で変わらない量 (参照速度など)
 }
 
 # 左右で項ごと入れ替える種別 → 相手の種別

@@ -72,9 +72,11 @@ DRIBBLE_TARGET_POLICY_TERM_SPECS = POLICY_TERM_SPECS + (
     ("ball_vel", 2, "xy"),
     ("foot_left_ball_pos_rel", 2, "foot_l"),
     ("foot_right_ball_pos_rel", 2, "foot_r"),
+    # 2026-11-04: 参照速度 (曲率と参照速度の方式、mdp/observations.ref_speed)。左右反転で変わらない。
+    ("ref_speed", 1, "scalar"),
 )
 
-# Critic は特権情報 (ノイズなしのボール観測) を含む。1 ステップ 64 次元。
+# Critic は特権情報 (ノイズなしのボール観測) を含む。1 ステップ 65 次元 (2026-11-04: ref_speed で 64 → 65)。
 # 2026-10-22: 障害物を廃止したので obstacle_pos_rel を外した (66 → 64 次元)。
 DRIBBLE_TARGET_CRITIC_TERM_SPECS = CRITIC_TERM_SPECS + (
     ("target_pos_rel", 2, "xy"),
@@ -82,6 +84,7 @@ DRIBBLE_TARGET_CRITIC_TERM_SPECS = CRITIC_TERM_SPECS + (
     ("ball_vel", 2, "xy"),
     ("foot_left_ball_pos_rel", 2, "foot_l"),
     ("foot_right_ball_pos_rel", 2, "foot_r"),
+    ("ref_speed", 1, "scalar"),
 )
 
 # 歩行ポリシーから引き継がないドリブル専用の項 (Stage1 では zero_obs で 0 を入れる)。

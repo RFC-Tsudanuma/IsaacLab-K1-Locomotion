@@ -76,6 +76,7 @@ from .mdp.observations import (
     ball_vel,
     ball_vel_rel_vision,
     foot_to_ball_pos_rel,
+    ref_speed,
     target_pos_rel,
     zero_obs,
 )
@@ -86,6 +87,7 @@ from .mdp.rewards import (
     ball_proximity_to_target,
     ball_trajectory_deviation_penalty,
     ball_velocity_toward_target,
+    ball_velocity_tracking,
     impact_kick_reward,
     penalize_ball_clamping,
     push_ball_toward_target,
@@ -225,6 +227,9 @@ class K1DribbleTargetPolicyHistoryCfg(K1FlatPolicyHistoryCfg):
                 "filter_params": _BALL_FILTER_PARAMS},
         noise=None,  # 2026-11-01: ±0.05 → なし (フィルタの模倣で置き換え)
     )
+    # 2026-11-04: 曲率と参照速度の方式。ボールから経路に沿って lookahead (0.7m) 先の点の参照速度 [m/s]。
+    # 実機ではローカルプランナーが同じ式で計算して、目標の点と一緒に推論ノードへ渡す。ノイズ・遅れはまだ入れていない。
+    ref_speed = ObsTerm(func=ref_speed, params={"command_name": "dribble_target"})
 
 @configclass
 class K1DribbleTargetCriticHistoryCfg(K1FlatCriticHistoryCfg):
@@ -235,6 +240,7 @@ class K1DribbleTargetCriticHistoryCfg(K1FlatCriticHistoryCfg):
     ball_vel = ObsTerm(func=ball_vel)
     foot_left_ball_pos_rel = ObsTerm(func=foot_to_ball_pos_rel, params={"foot_body_name": "left_foot_link"})
     foot_right_ball_pos_rel = ObsTerm(func=foot_to_ball_pos_rel, params={"foot_body_name": "right_foot_link"})
+    ref_speed = ObsTerm(func=ref_speed, params={"command_name": "dribble_target"})
 
 @configclass
 class K1DribbleTargetObservationsCfg:
@@ -977,6 +983,39 @@ class K1DribbleTargetEnvCfg(_WALK_BASE_CFG):
             },
         )
 
+        # 2026-11-04: 固定の形 (L 字・C 字など) のウェイポイント追従から、曲率と参照速度の方式に変える。
+        # * 経路: 学習のエピソードは全部 trajectory_generator の軌道 (直線・円弧・S 字・停止と再加速をランダムにつなぐ、
+        #   30〜60 秒分、20000 本を最初に作って選ぶ)。評価 (generated_path_prob = 0) はレベルの形を 0.1m 間隔の点列にして
+        #   同じ式で参照速度を付ける。
+        # * 目標の点: ボールに一番近い経路上の点から 0.7m 先 (Pure Pursuit)。target_pos_rel はこの点を見る。
+        # * 観測に参照速度 ref_speed (目標の点の v_ref、1 次元) を足す (policy 59 → 60、critic 64 → 65)。
+        # * 報酬: 距離の減少の報酬 (ball / robot_progress_to_target) と、参照速度と関係なく速いほど得になる
+        #   ball_velocity_toward_target を外し、ボールの速度を参照速度 (経路の向き込み) に合わせる ball_velocity_tracking を入れる。
+        # * 停止: ボールが停止点から 0.3m 以内・0.1m/s 未満を停止時間保ったら先へ進む。ロボットとボールの距離の罰はそのまま。
+        # * 経路の引き直し (replan_dribble_path) はまだ入れていない。
+        self.commands.dribble_target.dense_path = True
+        self.commands.dribble_target.generated_path_prob = 1.0
+        self.commands.dribble_target.random_polyline_prob = 0.0
+        self.events.replan_dribble_path = None
+        # 生成した軌道の制限時間は 参照速度どおりの時間 × 1.3 + 5 秒 (上限 90 秒)。レベルの形は従来どおり。
+        self.episode_length_s = 90.0
+        self.rewards.ball_progress_to_target = None
+        self.rewards.robot_progress_to_target = None
+        self.rewards.ball_velocity_toward_target = None
+        self.curriculum.ball_progress_weight = None
+        self.curriculum.robot_progress_weight = None
+        self.curriculum.ball_velocity_weight = None
+        # weight 5: 外した 3 項の 1 ステップあたりの大きさ (150×0.012 + 40×0.012 + 3×0.75 ≈ 4.5) に合わせた。
+        # sigma 0.1: 速度の誤差 0.3m/s で 0.41、0.5m/s で 0.08。
+        self.rewards.ball_velocity_tracking = RewTerm(
+            func=ball_velocity_tracking, weight=0.0, params={"command_name": "dribble_target", "sigma": 0.1}
+        )
+        # ほかのドリブル報酬と同じく、Stage2 の最初の 500 iteration で 0 → 5 に上げる (resume で続けるランでは最初から 5)。
+        self.curriculum.ball_velocity_tracking_weight = CurrTerm(
+            func=modify_reward_weight_linear,
+            params={"term_name": "ball_velocity_tracking", "start_weight": 0.0, "end_weight": 5.0, **_phase2},
+        )
+
 @configclass
 class K1DribbleTargetEnvCfg_ResumeMature(K1DribbleTargetEnvCfg):
     """Stage2 で既に成熟済み (Level5 到達済み) の checkpoint を、新規プロセスとして
@@ -1166,6 +1205,7 @@ class K1DribbleTargetWalkPhaseEnvCfg(K1DribbleTargetEnvCfg):
         self.rewards.ball_velocity_toward_target = None
         self.rewards.impact_kick_reward = None
         self.rewards.ball_trajectory_deviation_penalty = None
+        self.rewards.ball_velocity_tracking = None
         self.terminations.ball_too_far = None
         self.terminations.ball_reached_target = None
         # termination_penalty の term_keys が walk-phase に存在しない termination term
@@ -1186,6 +1226,7 @@ class K1DribbleTargetWalkPhaseEnvCfg(K1DribbleTargetEnvCfg):
         self.curriculum.ball_velocity_weight = None
         self.curriculum.impact_kick_weight = None
         self.curriculum.trajectory_deviation_weight = None
+        self.curriculum.ball_velocity_tracking_weight = None
         self.curriculum.dribble_target_range = None
         # Stage2 で再導入した速度追従報酬のフェードアウトも無効化する。walk-phase では
         # K1FlatEnvCfg 由来の元の重み (track_lin_vel_xy_exp=1.5, track_lin_vel_xy_coarse=2.4,

@@ -498,6 +498,19 @@ def target_pos_rel(
     return _to_body_yaw_xy(robot, target_w - robot.data.root_pos_w[:, :2])
 
 
+
+def ref_speed(env: ManagerBasedRLEnv, command_name: str = "dribble_target") -> torch.Tensor:
+    """参照速度 [m/s] (N, 1): ボールから経路に沿って lookahead 先の点 (目標の点) の参照速度 (2026-11-04、dense_path)。
+
+    実機ではローカルプランナーが同じ曲率の計算で v_ref を出し、目標の点と一緒に推論ノードへ渡す。
+    dense_path でないコマンドでは 0。
+    """
+    cmd = env.command_manager.get_term(command_name)
+    v = getattr(cmd, "v_ref", None)
+    if v is None:
+        return torch.zeros(env.num_envs, 1, device=env.device)
+    return v.unsqueeze(1)
+
 def foot_to_ball_pos_rel(
     env: ManagerBasedRLEnv,
     foot_body_name: str,

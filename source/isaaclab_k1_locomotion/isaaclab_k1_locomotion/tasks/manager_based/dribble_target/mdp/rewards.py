@@ -2119,3 +2119,21 @@ def obstacle_avoidance_penalty(
         d = torch.norm(env.scene[cfg.name].data.root_pos_w[:, :2] - pos, dim=1) - obstacle_radius
         total = total + torch.exp(-(d.clamp(min=0.0) / sigma) ** 2)
     return total
+
+
+
+def ball_velocity_tracking(
+    env: ManagerBasedRLEnv,
+    command_name: str = "dribble_target",
+    sigma: float = 0.1,
+    ball_cfg: SceneEntityCfg = SceneEntityCfg("soccer_ball"),
+) -> torch.Tensor:
+    """ボールの速度を参照速度に合わせる (2026-11-04、dense_path): exp(-|v_ball - v_ref t|^2 / sigma)。
+
+    v_ref = ボールの位置 (経路上で一番近い点) の参照速度、t = そこでの経路の向き。向きも含めて合わせる
+    (横に逸れる速度も誤差になる)。停止点の近くでは v_ref = 0 (ボールを止めて待つ)。
+    """
+    cmd = env.command_manager.get_term(command_name)
+    v = env.scene[ball_cfg.name].data.root_lin_vel_w[:, :2]
+    ref = cmd.v_ref_ball.unsqueeze(1) * cmd.path_tangent
+    return torch.exp(-torch.sum((v - ref) ** 2, dim=1) / sigma)
