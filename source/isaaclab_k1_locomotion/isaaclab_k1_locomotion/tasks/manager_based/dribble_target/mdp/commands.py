@@ -1410,7 +1410,8 @@ class WaypointPose2dCommand(CommandTerm):
                 gcfg = TrajectoryGeneratorCfg(**{**cfg.generator_params, "waypoint_spacing": cfg.dense_spacing})
                 pool = generate_pool(gcfg, cfg.generator_pool_size, m, seed=cfg.generator_pool_seed,
                                      cache_dir=os.path.expanduser(cfg.generator_pool_cache_dir) if cfg.generator_pool_cache_dir else None)
-                self.pool = {k: torch.as_tensor(v, device=dev) for k, v in pool.items()}
+                # プールは CPU に置き、リセットで選んだ分だけ GPU に送る (12GB の GPU では GPU に置くと学習の更新で足りなくなった)
+                self.pool = {k: torch.as_tensor(v) for k, v in pool.items()}
             self.metrics["v_ref"] = torch.zeros(n, device=dev)
             self.metrics["path_progress"] = torch.zeros(n, device=dev)
 
@@ -1566,8 +1567,9 @@ class WaypointPose2dCommand(CommandTerm):
             gen = torch.rand(k, device=dev) < cfg.generated_path_prob
             g = torch.nonzero(gen).flatten()
             if len(g) > 0:
-                j = torch.randint(0, len(self.pool["count"]), (len(g),), device=dev)
-                gp = self.pool["points"][j]
+                j = torch.randint(0, len(self.pool["count"]), (len(g),))
+                picked = {key: val[j].to(dev) for key, val in self.pool.items()}
+                gp = picked["points"]
                 # 左右をランダムに反転し、omni_prob の割合で進行方向を全方位にする (レベルの形と同じ)
                 sign = torch.where(torch.rand(len(g), 1, device=dev) < 0.5, -1.0, 1.0)
                 gp = torch.stack([gp[..., 0], gp[..., 1] * sign], 2)
@@ -1578,12 +1580,12 @@ class WaypointPose2dCommand(CommandTerm):
                 ).view(-1, 1)
                 c, s_ = torch.cos(psi), torch.sin(psi)
                 pts[g] = torch.stack([c * gp[..., 0] - s_ * gp[..., 1], s_ * gp[..., 0] + c * gp[..., 1]], 2)
-                v[g] = self.pool["speeds"][j]
-                hold[g] = self.pool["hold_s"][j]
-                n_pts[g] = self.pool["count"][j]
+                v[g] = picked["speeds"]
+                hold[g] = picked["hold_s"]
+                n_pts[g] = picked["count"]
                 # 制限時間 = 参照速度どおりの時間 × scale + margin (上限 generated_time_limit_max_s)
                 ids_g = env_ids[g]
-                self.time_limit_s[ids_g] = (self.pool["time_s"][j] * cfg.generated_time_limit_scale + cfg.time_limit_margin_s).clamp(
+                self.time_limit_s[ids_g] = (picked["time_s"] * cfg.generated_time_limit_scale + cfg.time_limit_margin_s).clamp(
                     max=cfg.generated_time_limit_max_s
                 )
                 self.path_length_m[ids_g] = torch.norm(gp[:, 1:] - gp[:, :-1], dim=2).sum(1)
