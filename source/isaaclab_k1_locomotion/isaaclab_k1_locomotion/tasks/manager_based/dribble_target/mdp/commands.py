@@ -1610,9 +1610,12 @@ class WaypointPose2dCommand(CommandTerm):
         carrot = torch.minimum(torch.minimum(p + ahead, last), self.stop_idx[ids])
         self.carrot[ids] = carrot
         self.v_ref[ids] = self.path_v[ids, carrot]
-        # ボールの位置の参照速度。停止点の stop_radius 以内では 0 (止めて待つ)
+        # ボールの位置の参照速度。停止点の stop_radius 以内では 0 (止めて待つ)。それ以外は下限 ball_ref_speed_min
+        # (終点の stop_radius 以内では下限をかけない)
         near_stop = (self.stop_idx[ids] < self.path_n[ids]) & ((self.stop_idx[ids] - p).float() * cfg.dense_spacing < cfg.stop_radius)
-        self.v_ref_ball[ids] = torch.where(near_stop, torch.zeros_like(carrot, dtype=torch.float), self.path_v[ids, p])
+        near_end = (last - p).float() * cfg.dense_spacing < cfg.stop_radius
+        v_ball = torch.where(near_end, self.path_v[ids, p], self.path_v[ids, p].clamp(min=cfg.ball_ref_speed_min))
+        self.v_ref_ball[ids] = torch.where(near_stop, torch.zeros_like(v_ball), v_ball)
         a = torch.minimum(p, last - 1)
         t = self.path_w[ids, a + 1] - self.path_w[ids, a]
         self.path_tangent[ids] = t / torch.norm(t, dim=1, keepdim=True).clamp(min=1e-6)
@@ -1810,6 +1813,11 @@ class WaypointPose2dCommandCfg(CommandTermCfg):
 
     stop_speed: float = 0.1
     """速さこの値 [m/s] 未満の状態が停止時間続いたら、停止を解除して先へ進む。"""
+
+    ball_ref_speed_min: float = 0.0
+    """ボールの位置の参照速度 (v_ref_ball、ball_velocity_tracking の報酬で使う) の下限 [m/s]。停止点と終点の
+    stop_radius 以内では下限をかけず、プロファイルどおり (停止点では 0)。始点の v = 0 でボールを止めたまま
+    報酬が最大になる局所解を避ける (2026-11-05)。観測の ref_speed (目標の点の v_ref) には効かない。"""
 
     generated_path_prob: float = 0.0
     """エピソードを trajectory_generator の軌道 (プール) にする割合。0 ならプールを作らない (評価はレベルの形のまま)。"""

@@ -996,6 +996,9 @@ class K1DribbleTargetEnvCfg(_WALK_BASE_CFG):
         self.commands.dribble_target.dense_path = True
         self.commands.dribble_target.generated_path_prob = 1.0
         self.commands.dribble_target.random_polyline_prob = 0.0
+        # 2026-11-05: ボールの参照速度 (報酬用) に下限 0.3m/s。停止点と終点の 0.3m 以内では下限なし (0 まで下がる)。
+        # 始点の v = 0 のままだとボールを止めて立つ局所解に入った (2026-11-04_15-40-16 で 7660 iteration 成功 0)。
+        self.commands.dribble_target.ball_ref_speed_min = 0.3
         self.events.replan_dribble_path = None
         # 生成した軌道の制限時間は 参照速度どおりの時間 × 1.3 + 5 秒 (上限 90 秒)。レベルの形は従来どおり。
         self.episode_length_s = 90.0

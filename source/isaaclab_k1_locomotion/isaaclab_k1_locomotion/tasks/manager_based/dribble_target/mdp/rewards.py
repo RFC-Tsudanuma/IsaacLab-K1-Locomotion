@@ -2131,7 +2131,8 @@ def ball_velocity_tracking(
     """ボールの速度を参照速度に合わせる (2026-11-04、dense_path): exp(-|v_ball - v_ref t|^2 / sigma)。
 
     v_ref = ボールの位置 (経路上で一番近い点) の参照速度、t = そこでの経路の向き。向きも含めて合わせる
-    (横に逸れる速度も誤差になる)。停止点の近くでは v_ref = 0 (ボールを止めて待つ)。
+    (横に逸れる速度も誤差になる)。停止点の近くでは v_ref = 0 (ボールを止めて待つ)。それ以外は
+    下限 ball_ref_speed_min (終点の近くでは下限なし、2026-11-05)。
     """
     cmd = env.command_manager.get_term(command_name)
     v = env.scene[ball_cfg.name].data.root_lin_vel_w[:, :2]
