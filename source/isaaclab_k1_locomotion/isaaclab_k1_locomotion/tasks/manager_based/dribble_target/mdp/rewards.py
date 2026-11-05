@@ -2153,10 +2153,40 @@ def ball_path_progress(
     きっかけがなく、止めて立つ局所解に入った (2026-11-05_08-28-08) ため、前に進むほど得になる項を足す。
     目標の点はボールと一緒に動くので、目標までの距離の減少 (ball_progress_to_target) では代わりにならない。
     """
+    s = _ball_path_s(env, command_name, ball_cfg)
+    return _potential_progress(env, "_dribble_prev_ball_path_s", -s, max_progress_per_step)
+
+
+def _ball_path_s(env: ManagerBasedRLEnv, command_name: str, ball_cfg: SceneEntityCfg) -> torch.Tensor:
+    """ボールの経路上の位置 s [m] (ball_path_progress の docstring 参照)。"""
     cmd = env.command_manager.get_term(command_name)
     ar = torch.arange(env.num_envs, device=env.device)
     ds = cmd.cfg.dense_spacing
     ball_xy = env.scene[ball_cfg.name].data.root_pos_w[:, :2]
     along = torch.sum((ball_xy - cmd.path_w[ar, cmd.progress]) * cmd.path_tangent, dim=1).clamp(-0.5 * ds, 0.5 * ds)
-    s = cmd.progress.float() * ds + along
-    return _potential_progress(env, "_dribble_prev_ball_path_s", -s, max_progress_per_step)
+    return cmd.progress.float() * ds + along
+
+
+def robot_path_progress(
+    env: ManagerBasedRLEnv,
+    command_name: str = "dribble_target",
+    max_progress_per_step: float | None = 0.02,
+    behind_offset: float = 0.3,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    ball_cfg: SceneEntityCfg = SceneEntityCfg("soccer_ball"),
+) -> torch.Tensor:
+    """ロボットの経路に沿った進み具合の 1 ステップ分 [m] (2026-11-05、dense_path、ポテンシャル形式)。
+
+    距離 = |ロボット - ボールの裏| + ボールから終点までの経路の残り (ボールの裏 = ボール - 経路の向き × behind_offset)。
+    robot_progress_to_target (behind_offset 付き、ロボット → ボールの裏 → 目標の道のり) を経路に置き換えたもの。
+    ボールに当たる前はボールの裏へ歩くと、当たった後はボールを経路に沿って運ぶと得になる。ボールを追い越すと損。
+    ball_velocity_tracking と ball_path_progress だけでは、ボールが動くまで何の後押しもなく、その場足踏みの
+    局所解に入った (2026-11-05_13-03-11 で 4318 iteration 成功 0)。
+    """
+    cmd = env.command_manager.get_term(command_name)
+    ball_xy = env.scene[ball_cfg.name].data.root_pos_w[:, :2]
+    robot_xy = env.scene[asset_cfg.name].data.root_pos_w[:, :2]
+    behind = ball_xy - cmd.path_tangent * behind_offset
+    remaining = (cmd.path_n - 1).float() * cmd.cfg.dense_spacing - _ball_path_s(env, command_name, ball_cfg)
+    dist = torch.norm(robot_xy - behind, dim=1) + remaining
+    return _potential_progress(env, "_dribble_prev_robot_path_dist", dist, max_progress_per_step)

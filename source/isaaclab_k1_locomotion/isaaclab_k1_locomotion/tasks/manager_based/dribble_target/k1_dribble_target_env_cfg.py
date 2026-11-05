@@ -93,6 +93,7 @@ from .mdp.rewards import (
     penalize_ball_clamping,
     push_ball_toward_target,
     robot_facing_ball,
+    robot_path_progress,
     robot_progress_to_target,
     touch_ball,
 )
@@ -1029,6 +1030,20 @@ class K1DribbleTargetEnvCfg(_WALK_BASE_CFG):
             func=modify_reward_weight_linear,
             params={"term_name": "ball_path_progress", "start_weight": 0.0, "end_weight": 40.0, **_phase2},
         )
+        # 2026-11-05: ロボットの経路に沿った進み具合 (ロボット → ボールの裏 0.3m → 経路の残り の道のりの減少)。
+        # weight・クランプ・behind_offset・フェード (150 iteration で 0 → 150) は外した robot_progress_to_target と同じ。
+        # ボールの報酬だけでは、ボールが動くまで後押しがなく、その場足踏みの局所解に入った (2026-11-05_13-03-11)。
+        self.rewards.robot_path_progress = RewTerm(
+            func=robot_path_progress, weight=0.0,
+            params={"command_name": "dribble_target", "max_progress_per_step": 0.02, "behind_offset": 0.3},
+        )
+        self.curriculum.robot_path_progress_weight = CurrTerm(
+            func=modify_reward_weight_linear,
+            params={
+                "term_name": "robot_path_progress", "start_weight": 0.0, "end_weight": 150.0,
+                "start_step": 0, "end_step": 150 * _spi,
+            },
+        )
 
 @configclass
 class K1DribbleTargetEnvCfg_ResumeMature(K1DribbleTargetEnvCfg):
@@ -1221,6 +1236,7 @@ class K1DribbleTargetWalkPhaseEnvCfg(K1DribbleTargetEnvCfg):
         self.rewards.ball_trajectory_deviation_penalty = None
         self.rewards.ball_velocity_tracking = None
         self.rewards.ball_path_progress = None
+        self.rewards.robot_path_progress = None
         self.terminations.ball_too_far = None
         self.terminations.ball_reached_target = None
         # termination_penalty の term_keys が walk-phase に存在しない termination term
@@ -1243,6 +1259,7 @@ class K1DribbleTargetWalkPhaseEnvCfg(K1DribbleTargetEnvCfg):
         self.curriculum.trajectory_deviation_weight = None
         self.curriculum.ball_velocity_tracking_weight = None
         self.curriculum.ball_path_progress_weight = None
+        self.curriculum.robot_path_progress_weight = None
         self.curriculum.dribble_target_range = None
         # Stage2 で再導入した速度追従報酬のフェードアウトも無効化する。walk-phase では
         # K1FlatEnvCfg 由来の元の重み (track_lin_vel_xy_exp=1.5, track_lin_vel_xy_coarse=2.4,
