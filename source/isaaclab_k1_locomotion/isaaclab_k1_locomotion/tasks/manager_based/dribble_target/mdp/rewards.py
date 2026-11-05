@@ -2138,3 +2138,25 @@ def ball_velocity_tracking(
     v = env.scene[ball_cfg.name].data.root_lin_vel_w[:, :2]
     ref = cmd.v_ref_ball.unsqueeze(1) * cmd.path_tangent
     return torch.exp(-torch.sum((v - ref) ** 2, dim=1) / sigma)
+
+
+def ball_path_progress(
+    env: ManagerBasedRLEnv,
+    command_name: str = "dribble_target",
+    max_progress_per_step: float | None = 0.02,
+    ball_cfg: SceneEntityCfg = SceneEntityCfg("soccer_ball"),
+) -> torch.Tensor:
+    """経路に沿ってボールが進んだ距離の 1 ステップ分 [m] (2026-11-05、dense_path、ポテンシャル形式)。
+
+    s = progress × dense_spacing + (ボール - 経路の点) の経路の向きへの射影 (±dense_spacing/2 でクランプ)。
+    点が切り替わる中点で s が連続になる。ball_velocity_tracking だけでは歩行モデルからボールを動かし始める
+    きっかけがなく、止めて立つ局所解に入った (2026-11-05_08-28-08) ため、前に進むほど得になる項を足す。
+    目標の点はボールと一緒に動くので、目標までの距離の減少 (ball_progress_to_target) では代わりにならない。
+    """
+    cmd = env.command_manager.get_term(command_name)
+    ar = torch.arange(env.num_envs, device=env.device)
+    ds = cmd.cfg.dense_spacing
+    ball_xy = env.scene[ball_cfg.name].data.root_pos_w[:, :2]
+    along = torch.sum((ball_xy - cmd.path_w[ar, cmd.progress]) * cmd.path_tangent, dim=1).clamp(-0.5 * ds, 0.5 * ds)
+    s = cmd.progress.float() * ds + along
+    return _potential_progress(env, "_dribble_prev_ball_path_s", -s, max_progress_per_step)

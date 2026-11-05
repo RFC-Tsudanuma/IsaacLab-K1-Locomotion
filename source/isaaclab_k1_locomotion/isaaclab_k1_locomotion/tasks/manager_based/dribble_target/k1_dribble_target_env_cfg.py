@@ -83,6 +83,7 @@ from .mdp.observations import (
 from .mdp.rewards import (
     approach_ball_progress,
     ball_control_radius_penalty,
+    ball_path_progress,
     ball_progress_to_target,
     ball_proximity_to_target,
     ball_trajectory_deviation_penalty,
@@ -1018,6 +1019,16 @@ class K1DribbleTargetEnvCfg(_WALK_BASE_CFG):
             func=modify_reward_weight_linear,
             params={"term_name": "ball_velocity_tracking", "start_weight": 0.0, "end_weight": 5.0, **_phase2},
         )
+        # 2026-11-05: 経路に沿ってボールが進んだ距離 (1 ステップ分、±0.02m でクランプ)。weight・クランプ・フェードは
+        # 外した ball_progress_to_target と同じ (0 → 40)。速度の報酬だけでは歩行モデルから止めて立つ局所解に入った
+        # (2026-11-05_08-28-08 で 2077 iteration 成功 0)。
+        self.rewards.ball_path_progress = RewTerm(
+            func=ball_path_progress, weight=0.0, params={"command_name": "dribble_target", "max_progress_per_step": 0.02}
+        )
+        self.curriculum.ball_path_progress_weight = CurrTerm(
+            func=modify_reward_weight_linear,
+            params={"term_name": "ball_path_progress", "start_weight": 0.0, "end_weight": 40.0, **_phase2},
+        )
 
 @configclass
 class K1DribbleTargetEnvCfg_ResumeMature(K1DribbleTargetEnvCfg):
@@ -1209,6 +1220,7 @@ class K1DribbleTargetWalkPhaseEnvCfg(K1DribbleTargetEnvCfg):
         self.rewards.impact_kick_reward = None
         self.rewards.ball_trajectory_deviation_penalty = None
         self.rewards.ball_velocity_tracking = None
+        self.rewards.ball_path_progress = None
         self.terminations.ball_too_far = None
         self.terminations.ball_reached_target = None
         # termination_penalty の term_keys が walk-phase に存在しない termination term
@@ -1230,6 +1242,7 @@ class K1DribbleTargetWalkPhaseEnvCfg(K1DribbleTargetEnvCfg):
         self.curriculum.impact_kick_weight = None
         self.curriculum.trajectory_deviation_weight = None
         self.curriculum.ball_velocity_tracking_weight = None
+        self.curriculum.ball_path_progress_weight = None
         self.curriculum.dribble_target_range = None
         # Stage2 で再導入した速度追従報酬のフェードアウトも無効化する。walk-phase では
         # K1FlatEnvCfg 由来の元の重み (track_lin_vel_xy_exp=1.5, track_lin_vel_xy_coarse=2.4,
