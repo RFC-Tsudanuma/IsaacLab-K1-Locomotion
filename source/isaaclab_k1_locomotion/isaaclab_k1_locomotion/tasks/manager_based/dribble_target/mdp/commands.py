@@ -1404,6 +1404,8 @@ class WaypointPose2dCommand(CommandTerm):
             self.path_tangent = torch.zeros(n, 2, device=dev)  # 報酬: ボールの位置の経路の向き
             self.speed_params = self._speed_params()
             self.pool = None
+            # 生成した軌道の参照速度の上限 (generated_speed_curriculum が段階ごとに書き換える。無ければプールのまま)
+            self.gen_v_max = float("inf")
             if cfg.generated_path_prob > 0.0:
                 from .trajectory_generator import TrajectoryGeneratorCfg, generate_pool
 
@@ -1580,12 +1582,22 @@ class WaypointPose2dCommand(CommandTerm):
                 ).view(-1, 1)
                 c, s_ = torch.cos(psi), torch.sin(psi)
                 pts[g] = torch.stack([c * gp[..., 0] - s_ * gp[..., 1], s_ * gp[..., 0] + c * gp[..., 1]], 2)
-                v[g] = picked["speeds"]
+                # 参照速度を今の段階の上限で切る (定数で上から切っても加減速の制限は満たしたまま)。参照速度どおりの
+                # 時間は、切った分だけ区間の時間を足し直す
+                vp = picked["speeds"]
+                vc = vp.clamp(max=self.gen_v_max)
+                seg = torch.arange(m - 1, device=dev).unsqueeze(0) < (picked["count"] - 1).unsqueeze(1)
+
+                def travel(vv):
+                    return (sp / (0.5 * (vv[:, 1:] + vv[:, :-1])).clamp(min=1e-3) * seg).sum(1)
+
+                time_s = picked["time_s"] + travel(vc) - travel(vp)
+                v[g] = vc
                 hold[g] = picked["hold_s"]
                 n_pts[g] = picked["count"]
                 # 制限時間 = 参照速度どおりの時間 × scale + margin (上限 generated_time_limit_max_s)
                 ids_g = env_ids[g]
-                self.time_limit_s[ids_g] = (picked["time_s"] * cfg.generated_time_limit_scale + cfg.time_limit_margin_s).clamp(
+                self.time_limit_s[ids_g] = (time_s * cfg.generated_time_limit_scale + cfg.time_limit_margin_s).clamp(
                     max=cfg.generated_time_limit_max_s
                 )
                 self.path_length_m[ids_g] = torch.norm(gp[:, 1:] - gp[:, :-1], dim=2).sum(1)
