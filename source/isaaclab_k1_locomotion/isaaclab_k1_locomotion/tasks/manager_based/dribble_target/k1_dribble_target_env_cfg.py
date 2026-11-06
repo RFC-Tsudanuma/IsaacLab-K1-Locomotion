@@ -56,7 +56,6 @@ from .history_layout import DRIBBLE_TARGET_POLICY_EXTRA_TERMS
 from .velocity_env_cfg import MySceneCfg
 from .mdp.curriculums import (
     dribble_target_range_curriculum,
-    generated_speed_curriculum,
     log_ball_front_ratio,
     modify_gait_phase_cmd_threshold_linear,
     modify_reward_weight_linear,
@@ -1002,22 +1001,9 @@ class K1DribbleTargetEnvCfg(_WALK_BASE_CFG):
         # 2026-11-05: ボールの参照速度 (報酬用) に下限 0.3m/s。停止点と終点の 0.3m 以内では下限なし (0 まで下がる)。
         # 始点の v = 0 のままだとボールを止めて立つ局所解に入った (2026-11-04_15-40-16 で 7660 iteration 成功 0)。
         self.commands.dribble_target.ball_ref_speed_min = 0.3
-        # 2026-11-06: 生成した軌道の参照速度の上限を 0.5 → 0.6 → 0.7 → 0.8 m/s と段階的に上げる (generated_speed_curriculum)。
-        # v_max 0.8 から始めると速い直線で転倒が多かった (2026-11-05_22-37-56、転倒 0.34〜0.36)。進級は失敗率の EMA < 0.4
-        # (成功 60% 超) かつ 300 iteration 以上 (dribble_target_range と同じ EMA の重み 1/2000)。
-        # 遅い段階では長い軌道の参照速度どおりの時間が延びる (0.5 m/s で最大 約 1.6 倍) ので、制限時間の上限と
-        # エピソードの長さを 90 → 130 秒にする。
-        self.curriculum.generated_speed = CurrTerm(
-            func=generated_speed_curriculum,
-            params={
-                "command_name": "dribble_target", "success_term_name": "ball_reached_target",
-                "v_max_stages": [0.5, 0.6, 0.7, 0.8], "error_threshold": 0.4, "min_iterations": 300,
-            },
-        )
-        self.commands.dribble_target.generated_time_limit_max_s = 130.0
         self.events.replan_dribble_path = None
-        # 生成した軌道の制限時間は 参照速度どおりの時間 × 1.3 + 5 秒 (上限 130 秒、下の generated_speed を参照)。レベルの形は従来どおり。
-        self.episode_length_s = 130.0
+        # 生成した軌道の制限時間は 参照速度どおりの時間 × 1.3 + 5 秒 (上限 90 秒)。レベルの形は従来どおり。
+        self.episode_length_s = 90.0
         self.rewards.ball_progress_to_target = None
         self.rewards.robot_progress_to_target = None
         self.rewards.ball_velocity_toward_target = None
@@ -1274,7 +1260,6 @@ class K1DribbleTargetWalkPhaseEnvCfg(K1DribbleTargetEnvCfg):
         self.curriculum.ball_velocity_tracking_weight = None
         self.curriculum.ball_path_progress_weight = None
         self.curriculum.robot_path_progress_weight = None
-        self.curriculum.generated_speed = None
         self.curriculum.dribble_target_range = None
         # Stage2 で再導入した速度追従報酬のフェードアウトも無効化する。walk-phase では
         # K1FlatEnvCfg 由来の元の重み (track_lin_vel_xy_exp=1.5, track_lin_vel_xy_coarse=2.4,
