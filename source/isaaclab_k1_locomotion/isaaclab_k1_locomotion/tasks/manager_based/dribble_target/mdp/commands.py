@@ -1412,6 +1412,13 @@ class WaypointPose2dCommand(CommandTerm):
                                      cache_dir=os.path.expanduser(cfg.generator_pool_cache_dir) if cfg.generator_pool_cache_dir else None)
                 # プールは CPU に置き、リセットで選んだ分だけ GPU に送る (12GB の GPU では GPU に置くと学習の更新で足りなくなった)
                 self.pool = {k: torch.as_tensor(v) for k, v in pool.items()}
+            # 地面の端 (x, y の絶対値の上限 [m])。terrain_generator の地面は原点を中心に置かれる
+            self.terrain_half = None
+            terrain = getattr(env.scene, "terrain", None)
+            tg = terrain.cfg.terrain_generator if terrain is not None else None
+            if tg is not None and cfg.generated_bounds_margin_m is not None:
+                self.terrain_half = (tg.size[0] * tg.num_rows / 2 + tg.border_width - cfg.generated_bounds_margin_m,
+                                     tg.size[1] * tg.num_cols / 2 + tg.border_width - cfg.generated_bounds_margin_m)
             self.metrics["v_ref"] = torch.zeros(n, device=dev)
             self.metrics["path_progress"] = torch.zeros(n, device=dev)
 
@@ -1572,12 +1579,14 @@ class WaypointPose2dCommand(CommandTerm):
                 gp = picked["points"]
                 # 左右をランダムに反転し、omni_prob の割合で進行方向を全方位にする (レベルの形と同じ)
                 sign = torch.where(torch.rand(len(g), 1, device=dev) < 0.5, -1.0, 1.0)
-                gp = torch.stack([gp[..., 0], gp[..., 1] * sign], 2)
                 psi = torch.where(
                     torch.rand(len(g), device=dev) < cfg.omni_prob,
                     torch.empty(len(g), device=dev).uniform_(-math.pi, math.pi),
                     torch.zeros(len(g), device=dev),
                 ).view(-1, 1)
+                if self.terrain_half is not None:
+                    sign, psi = self._fit_orientation(gp, picked["count"], start[g], sign, psi)
+                gp = torch.stack([gp[..., 0], gp[..., 1] * sign], 2)
                 c, s_ = torch.cos(psi), torch.sin(psi)
                 pts[g] = torch.stack([c * gp[..., 0] - s_ * gp[..., 1], s_ * gp[..., 0] + c * gp[..., 1]], 2)
                 v[g] = picked["speeds"]
@@ -1600,6 +1609,26 @@ class WaypointPose2dCommand(CommandTerm):
         has = hold > 0.0
         self.stop_idx[env_ids] = torch.where(has.any(1), has.float().argmax(1), torch.full_like(n_pts, m))
         self._dense_targets(env_ids)
+
+    def _fit_orientation(self, gp, count, start, sign, psi):
+        """生成した軌道 gp (g, m, 2) の向きを、全部の点 (count まで) が地面の内側 (terrain_half) に入るように選ぶ。
+        候補 0 は渡された (sign, psi)、残りは左右の反転と方位を一様に選ぶ。入る候補のうち最初のもの、
+        どれも入らなければ端からの余裕が一番大きいもの。"""
+        g, t, dev = len(gp), self.cfg.generated_orient_tries, self.device
+        signs = torch.cat([sign, torch.where(torch.rand(g, t - 1, device=dev) < 0.5, -1.0, 1.0)], 1)  # (g, t)
+        psis = torch.cat([psi, torch.empty(g, t - 1, device=dev).uniform_(-math.pi, math.pi)], 1)
+        x, y = gp[:, None, :, 0], gp[:, None, :, 1] * signs[..., None]  # (g, t, m)
+        c, s_ = torch.cos(psis)[..., None], torch.sin(psis)[..., None]
+        wx = c * x - s_ * y + start[:, None, None, 0]
+        wy = s_ * x + c * y + start[:, None, None, 1]
+        hx, hy = self.terrain_half
+        slack = torch.minimum(hx - wx.abs(), hy - wy.abs())
+        valid = torch.arange(gp.shape[1], device=dev) < count.to(dev)[:, None, None]
+        slack = torch.where(valid, slack, torch.full_like(slack, float("inf"))).min(2).values  # (g, t)
+        fits = slack >= 0.0
+        best = torch.where(fits.any(1), fits.float().argmax(1), slack.argmax(1))
+        ar = torch.arange(g, device=dev)
+        return signs[ar, best].view(-1, 1), psis[ar, best].view(-1, 1)
 
     def _dense_targets(self, ids: torch.Tensor):
         """dense_path: progress と停止点から、目標の点・参照速度・経路の向きを決める。"""
@@ -1821,6 +1850,14 @@ class WaypointPose2dCommandCfg(CommandTermCfg):
 
     generated_path_prob: float = 0.0
     """エピソードを trajectory_generator の軌道 (プール) にする割合。0 ならプールを作らない (評価はレベルの形のまま)。"""
+
+    generated_bounds_margin_m: float | None = 1.5
+    """生成した軌道の向き (回転・左右の反転) を generated_orient_tries 通り試し、全部の点が地面の端からこの距離 [m]
+    以上内側に入るものを使う (最初の候補は従来どおりの選び方)。どれも入らなければ端からの余裕が一番大きいもの。
+    None または地面が terrain_generator でない (平面) なら試さない。20〜40 m の軌道が地面 (±25 m) の外へ出て、
+    ロボットとボールが端から落ちるのを避ける (2026-11-07)。"""
+
+    generated_orient_tries: int = 32
 
     generator_params: dict = {}
     """TrajectoryGeneratorCfg の上書き (waypoint_spacing は dense_spacing を使う)。参照速度の式 (v_max, a_lat_max,
