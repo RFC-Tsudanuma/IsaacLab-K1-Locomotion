@@ -1403,15 +1403,28 @@ class WaypointPose2dCommand(CommandTerm):
             self.v_ref_ball = torch.zeros(n, device=dev)  # 報酬: ボールの位置の参照速度
             self.path_tangent = torch.zeros(n, 2, device=dev)  # 報酬: ボールの位置の経路の向き
             self.speed_params = self._speed_params()
+            # 軌道に戻る動作 (cfg.recover_enter_m)。path_dist = ボールと経路の距離、ball_vel_dir = ボールの速度の目標の向き
+            self.path_dist = torch.zeros(n, device=dev)
+            self.recovering = torch.zeros(n, dtype=torch.bool, device=dev)
+            self.recover_timer = torch.zeros(n, device=dev)
+            self.ball_vel_dir = torch.zeros(n, 2, device=dev)
             self.pool = None
+            self.pools = None  # レベルごとのプール (cfg.generator_levels)
             if cfg.generated_path_prob > 0.0:
                 from .trajectory_generator import TrajectoryGeneratorCfg, generate_pool
 
-                gcfg = TrajectoryGeneratorCfg(**{**cfg.generator_params, "waypoint_spacing": cfg.dense_spacing})
-                pool = generate_pool(gcfg, cfg.generator_pool_size, m, seed=cfg.generator_pool_seed,
-                                     cache_dir=os.path.expanduser(cfg.generator_pool_cache_dir) if cfg.generator_pool_cache_dir else None)
+                cache = os.path.expanduser(cfg.generator_pool_cache_dir) if cfg.generator_pool_cache_dir else None
                 # プールは CPU に置き、リセットで選んだ分だけ GPU に送る (12GB の GPU では GPU に置くと学習の更新で足りなくなった)
-                self.pool = {k: torch.as_tensor(v) for k, v in pool.items()}
+                if cfg.generator_levels:
+                    self.pools = []
+                    for i, lv in enumerate(cfg.generator_levels):
+                        gcfg = TrajectoryGeneratorCfg(**{**cfg.generator_params, **lv, "waypoint_spacing": cfg.dense_spacing})
+                        pool = generate_pool(gcfg, cfg.generator_pool_size_per_level, m, seed=cfg.generator_pool_seed + i, cache_dir=cache)
+                        self.pools.append({k: torch.as_tensor(v) for k, v in pool.items()})
+                else:
+                    gcfg = TrajectoryGeneratorCfg(**{**cfg.generator_params, "waypoint_spacing": cfg.dense_spacing})
+                    pool = generate_pool(gcfg, cfg.generator_pool_size, m, seed=cfg.generator_pool_seed, cache_dir=cache)
+                    self.pool = {k: torch.as_tensor(v) for k, v in pool.items()}
             # 地面の端 (x, y の絶対値の上限 [m])。terrain_generator の地面は原点を中心に置かれる
             self.terrain_half = None
             terrain = getattr(env.scene, "terrain", None)
@@ -1421,6 +1434,8 @@ class WaypointPose2dCommand(CommandTerm):
                                      tg.size[1] * tg.num_cols / 2 + tg.border_width - cfg.generated_bounds_margin_m)
             self.metrics["v_ref"] = torch.zeros(n, device=dev)
             self.metrics["path_progress"] = torch.zeros(n, device=dev)
+            self.metrics["path_dist"] = torch.zeros(n, device=dev)
+            self.metrics["recovering"] = torch.zeros(n, device=dev)
 
     def _speed_params(self) -> dict:
         from .trajectory_generator import TrajectoryGeneratorCfg
@@ -1570,12 +1585,20 @@ class WaypointPose2dCommand(CommandTerm):
         v, _ = path_speed_profile(pts, n_pts, sp, self.speed_params)
         hold = torch.zeros(k, m, device=dev)
         gen = torch.zeros(k, dtype=torch.bool, device=dev)
-        if self.pool is not None:
+        pools = self.pools or ([self.pool] if self.pool is not None else None)
+        if pools is not None:
             gen = torch.rand(k, device=dev) < cfg.generated_path_prob
             g = torch.nonzero(gen).flatten()
             if len(g) > 0:
-                j = torch.randint(0, len(self.pool["count"]), (len(g),))
-                picked = {key: val[j].to(dev) for key, val in self.pool.items()}
+                # env のレベルのプールから選ぶ (プールが 1 つなら全部そこから)
+                lv = self.env_level[env_ids[g]].clamp(max=len(pools) - 1).cpu() if self.pools else torch.zeros(len(g), dtype=torch.long)
+                picked = {key: torch.empty((len(g),) + val.shape[1:], dtype=val.dtype) for key, val in pools[0].items()}
+                for l in torch.unique(lv).tolist():
+                    sel = torch.nonzero(lv == l).flatten()
+                    j = torch.randint(0, len(pools[l]["count"]), (len(sel),))
+                    for key, val in pools[l].items():
+                        picked[key][sel] = val[j]
+                picked = {key: val.to(dev) for key, val in picked.items()}
                 gp = picked["points"]
                 # 左右をランダムに反転し、omni_prob の割合で進行方向を全方位にする (レベルの形と同じ)
                 sign = torch.where(torch.rand(len(g), 1, device=dev) < 0.5, -1.0, 1.0)
@@ -1599,13 +1622,17 @@ class WaypointPose2dCommand(CommandTerm):
                 )
                 self.path_length_m[ids_g] = torch.norm(gp[:, 1:] - gp[:, :-1], dim=2).sum(1)
         self.env_generated[env_ids] = gen
-        self.env_polyline[env_ids] = self.env_polyline[env_ids] | gen  # 進級の判定に数えない
+        if not self.pools:
+            self.env_polyline[env_ids] = self.env_polyline[env_ids] | gen  # 進級の判定に数えない
         self.path_w[env_ids] = pts + start.unsqueeze(1)
         self.path_v[env_ids] = v
         self.path_hold[env_ids] = hold
         self.path_n[env_ids] = n_pts
         self.progress[env_ids] = 0
         self.stop_timer[env_ids] = 0.0
+        self.path_dist[env_ids] = 0.0
+        self.recovering[env_ids] = False
+        self.recover_timer[env_ids] = 0.0
         has = hold > 0.0
         self.stop_idx[env_ids] = torch.where(has.any(1), has.float().argmax(1), torch.full_like(n_pts, m))
         self._dense_targets(env_ids)
@@ -1648,6 +1675,15 @@ class WaypointPose2dCommand(CommandTerm):
         a = torch.minimum(p, last - 1)
         t = self.path_w[ids, a + 1] - self.path_w[ids, a]
         self.path_tangent[ids] = t / torch.norm(t, dim=1, keepdim=True).clamp(min=1e-6)
+        self.ball_vel_dir[ids] = self.path_tangent[ids]
+        # 戻り中: 参照速度は recover_speed、ボールの速度の目標の向きはボール → 目標の点
+        rec = self.recovering[ids]
+        if rec.any():
+            to_c = self.path_w[ids, carrot] - self._tracked_xy()[ids]
+            to_c = to_c / torch.norm(to_c, dim=1, keepdim=True).clamp(min=1e-6)
+            self.ball_vel_dir[ids] = torch.where(rec.unsqueeze(1), to_c, self.path_tangent[ids])
+            self.v_ref[ids] = torch.where(rec, torch.full_like(self.v_ref[ids], cfg.recover_speed), self.v_ref[ids])
+            self.v_ref_ball[ids] = torch.where(rec, torch.full_like(self.v_ref_ball[ids], cfg.recover_speed), self.v_ref_ball[ids])
         self.waypoints_w[ids, 0, :2] = self.path_w[ids, carrot]
         self.num_waypoints[ids] = 1
         self.waypoint_index[ids] = 0
@@ -1661,7 +1697,16 @@ class WaypointPose2dCommand(CommandTerm):
         cand = self.progress.unsqueeze(1) + torch.arange(span + 1, device=self.device).unsqueeze(0)
         cand = torch.minimum(cand, torch.minimum(self.path_n - 1, self.stop_idx).unsqueeze(1))  # 未解除の停止点は越えない
         dist = torch.norm(self.path_w[ar.unsqueeze(1), cand] - ball_xy.unsqueeze(1), dim=2)
-        self.progress = cand[ar, dist.argmin(1)]
+        dmin, amin = dist.min(1)
+        nearest = cand[ar, amin]
+        self.path_dist = dmin
+        if cfg.recover_enter_m is not None:
+            # 戻り中は progress を止める (目標の点が先へ進まない)。recover_exit_m 未満で戻れたら一番近い点へ進める
+            self.recovering = torch.where(self.recovering, dmin >= cfg.recover_exit_m, dmin > cfg.recover_enter_m)
+            self.recover_timer = torch.where(self.recovering, self.recover_timer + self._env.step_dt, torch.zeros_like(self.recover_timer))
+            self.progress = torch.where(self.recovering, self.progress, nearest)
+        else:
+            self.progress = nearest
         # 停止: ボールが停止点から stop_radius 以内で、速さ stop_speed 未満の状態が path_hold 秒続いたら解除
         pending = self.stop_idx < self.path_n
         si = self.stop_idx.clamp(max=m - 1)
@@ -1679,6 +1724,8 @@ class WaypointPose2dCommand(CommandTerm):
         self._dense_targets(ar)
         self.metrics["v_ref"] = self.v_ref.clone()
         self.metrics["path_progress"] = self.progress.float() / (self.path_n - 1).clamp(min=1).float()
+        self.metrics["path_dist"] = self.path_dist.clone()
+        self.metrics["recovering"] = self.recovering.float()
 
     def _update_command(self):
         if self.cfg.dense_path:
@@ -1858,6 +1905,31 @@ class WaypointPose2dCommandCfg(CommandTermCfg):
     ロボットとボールが端から落ちるのを避ける (2026-11-07)。"""
 
     generated_orient_tries: int = 32
+
+    generator_levels: list[dict] | None = None
+    """カリキュラムのレベルごとの TrajectoryGeneratorCfg の上書き (generator_params の上に重ねる)。None なら
+    プールは 1 つ (generator_pool_size 本)。指定すると、レベルごとに generator_pool_size_per_level 本のプールを作り、
+    生成した軌道を env のレベル (env_level、dribble_target_range_curriculum が決める) のプールから選ぶ。
+    このときは生成した軌道のエピソードも進級の判定に数える (2026-11-09)。"""
+
+    generator_pool_size_per_level: int = 2000
+
+    recover_enter_m: float | None = None
+    """軌道に戻る動作 (2026-11-09)。ボールと経路の距離 (progress から前方 progress_search_m の点の中の最小) が
+    この値 [m] を超えたら「戻り中」。戻り中は progress を止め (目標の点は先へ進まない)、参照速度は recover_speed、
+    ボールの速度の目標の向きはボール → 目標の点。recover_exit_m 未満になったら戻れた (progress をそこへ進める)。
+    None で無効 (従来どおり、外れても progress は一番近い点へ進む)。"""
+
+    recover_exit_m: float = 0.15
+
+    recover_timeout_s: float = 5.0
+    """戻り中がこの時間 [s] 続いたら失敗 (terminations.off_path_dribble)。"""
+
+    recover_max_m: float = 2.0
+    """戻り中にボールと経路の距離がこの値 [m] を超えたら失敗。"""
+
+    recover_speed: float = 0.3
+    """戻り中の参照速度 [m/s] (観測の ref_speed と ball_velocity_tracking の両方)。"""
 
     generator_params: dict = {}
     """TrajectoryGeneratorCfg の上書き (waypoint_spacing は dense_spacing を使う)。参照速度の式 (v_max, a_lat_max,

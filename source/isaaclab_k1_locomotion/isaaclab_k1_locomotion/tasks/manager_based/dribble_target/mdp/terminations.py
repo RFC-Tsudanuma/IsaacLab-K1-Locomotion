@@ -145,3 +145,13 @@ def dribble_time_out(env: ManagerBasedRLEnv, command_name: str = "dribble_target
     """
     cmd = env.command_manager.get_term(command_name)
     return env.episode_length_buf >= torch.round(cmd.time_limit_s / env.step_dt).long()
+
+
+def off_path_dribble(env: ManagerBasedRLEnv, command_name: str = "dribble_target") -> torch.Tensor:
+    """軌道に戻れなかった (2026-11-09、dense_path の recover_enter_m): 戻り中が recover_timeout_s 続いた、
+    または戻り中にボールと経路の距離が recover_max_m を超えた。失敗として打ち切る。"""
+    cmd = env.command_manager.get_term(command_name)
+    rec = getattr(cmd, "recovering", None)
+    if rec is None or cmd.cfg.recover_enter_m is None:
+        return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+    return rec & ((cmd.recover_timer >= cmd.cfg.recover_timeout_s) | (cmd.path_dist > cmd.cfg.recover_max_m))

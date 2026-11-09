@@ -2133,10 +2133,11 @@ def ball_velocity_tracking(
     v_ref = ボールの位置 (経路上で一番近い点) の参照速度、t = そこでの経路の向き。向きも含めて合わせる
     (横に逸れる速度も誤差になる)。停止点の近くでは v_ref = 0 (ボールを止めて待つ)。それ以外は
     下限 ball_ref_speed_min (終点の近くでは下限なし、2026-11-05)。
+    軌道に戻る動作の戻り中は、v_ref = recover_speed、向き = ボール → 目標の点 (ball_vel_dir、2026-11-09)。
     """
     cmd = env.command_manager.get_term(command_name)
     v = env.scene[ball_cfg.name].data.root_lin_vel_w[:, :2]
-    ref = cmd.v_ref_ball.unsqueeze(1) * cmd.path_tangent
+    ref = cmd.v_ref_ball.unsqueeze(1) * getattr(cmd, "ball_vel_dir", cmd.path_tangent)
     return torch.exp(-torch.sum((v - ref) ** 2, dim=1) / sigma)
 
 
@@ -2190,3 +2191,20 @@ def robot_path_progress(
     remaining = (cmd.path_n - 1).float() * cmd.cfg.dense_spacing - _ball_path_s(env, command_name, ball_cfg)
     dist = torch.norm(robot_xy - behind, dim=1) + remaining
     return _potential_progress(env, "_dribble_prev_robot_path_dist", dist, max_progress_per_step)
+
+
+def ball_path_return(
+    env: ManagerBasedRLEnv,
+    command_name: str = "dribble_target",
+    deadband: float = 0.1,
+    max_progress_per_step: float | None = 0.02,
+) -> torch.Tensor:
+    """ボールが経路に近づいた距離の 1 ステップ分 [m] (2026-11-09、軌道に戻る動作、ポテンシャル形式)。
+
+    距離 = max(ボールと経路の距離 - deadband, 0) (経路の距離は WaypointPose2dCommand.path_dist)。
+    離れると負、近づくと正で、エピソードの和は始めと終わりの差になるので、外れて戻るのを繰り返しても稼げない。
+    ball_path_progress / ball_velocity_tracking は経路の向きしか見ないので、外れたまま進んでも損がなかった。
+    """
+    cmd = env.command_manager.get_term(command_name)
+    d = (cmd.path_dist - deadband).clamp(min=0.0)
+    return _potential_progress(env, "_dribble_prev_ball_path_dist", d, max_progress_per_step)

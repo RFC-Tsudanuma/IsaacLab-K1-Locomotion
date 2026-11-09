@@ -84,6 +84,7 @@ from .mdp.rewards import (
     approach_ball_progress,
     ball_control_radius_penalty,
     ball_path_progress,
+    ball_path_return,
     ball_progress_to_target,
     ball_proximity_to_target,
     ball_trajectory_deviation_penalty,
@@ -97,7 +98,7 @@ from .mdp.rewards import (
     robot_progress_to_target,
     touch_ball,
 )
-from .mdp.terminations import ball_reached_target, ball_too_far, dribble_time_out
+from .mdp.terminations import ball_reached_target, ball_too_far, dribble_time_out, off_path_dribble
 
 
 # NOTE (2026-10-22): 障害物 (旧 Level6〜8) は廃止した。障害物の回避は戦略側の経路計画 (pathplan_lib) に任せる。
@@ -1045,6 +1046,52 @@ class K1DribbleTargetEnvCfg(_WALK_BASE_CFG):
             },
         )
 
+        # 2026-11-09: 軌道に戻る動作。ボールと経路の距離が 0.3m を超えたら「戻り中」: 目標の点を先へ進めず、
+        # 参照速度 0.3m/s・向きはボール → 目標の点。0.15m 未満で戻れた (そこから参照速度に追従)。5 秒以内に戻れないか
+        # 2m を超えたら失敗 (off_path_dribble、termination_penalty -300)。以前は外れても目標の点が先へ進み、戻る理由が
+        # 無かった (停止点の横で止まって時間切れ・目標の点だけ終点に着く、model_39998 の評価)。
+        self.commands.dribble_target.recover_enter_m = 0.3
+        self.commands.dribble_target.recover_exit_m = 0.15
+        self.commands.dribble_target.recover_timeout_s = 5.0
+        self.commands.dribble_target.recover_max_m = 2.0
+        self.commands.dribble_target.recover_speed = 0.3
+        self.terminations.off_path_dribble = DoneTerm(func=off_path_dribble, params={"command_name": "dribble_target"})
+        self.rewards.termination_penalty.params = {"term_keys": ["base_contact", "base_height", "ball_too_far", "off_path_dribble"]}
+        # 経路に近づいた距離 (0.1m の不感帯、ポテンシャル形式)。weight・フェードは ball_path_progress と同じ (0 → 40)。
+        self.rewards.ball_path_return = RewTerm(
+            func=ball_path_return, weight=0.0,
+            params={"command_name": "dribble_target", "deadband": 0.1, "max_progress_per_step": 0.02},
+        )
+        self.curriculum.ball_path_return_weight = CurrTerm(
+            func=modify_reward_weight_linear,
+            params={"term_name": "ball_path_return", "start_weight": 0.0, "end_weight": 40.0, **_phase2},
+        )
+        # 外れた状態を練習するため、6〜12 秒ごとにボールの速度を各軸 ±0.6m/s 変える (向きはランダム)。
+        self.events.push_ball = EventTerm(
+            func=mdp.push_by_setting_velocity,
+            mode="interval",
+            interval_range_s=(6.0, 12.0),
+            params={"velocity_range": {"x": (-0.6, 0.6), "y": (-0.6, 0.6)}, "asset_cfg": SceneEntityCfg("soccer_ball")},
+        )
+
+        # 2026-11-09: 軌道の難しさのカリキュラム。レベルごとに trajectory_generator の設定を変えたプール (2000 本ずつ) を作り、
+        # env のレベル (dribble_target_range_curriculum、進級の規則は従来どおり) のプールから選ぶ。
+        # 短い直線 → 緩いカーブ → 急なカーブ・S 字 → 停止 → 全部 (従来の 30〜60 秒)。
+        # 長さは時間 episode_time_s で決まる (参照速度どおりに走った時間、加減速込み)。
+        _st, _arc, _s = (1.0, 0.0, 0.0, 0.0), (0.5, 0.5, 0.0, 0.0), (0.4, 0.35, 0.25, 0.0)
+        self.commands.dribble_target.generator_levels = [
+            {"segment_probs": _st, "episode_time_s": (4.0, 6.0)},  # L1: 直線 約 2〜3.5m
+            {"segment_probs": _st, "episode_time_s": (6.0, 9.0)},  # L2: 直線 約 3.5〜6m
+            {"segment_probs": _arc, "turn_radius": (2.0, 3.0), "arc_angle_deg": (45.0, 90.0), "episode_time_s": (9.0, 14.0)},  # L3
+            {"segment_probs": _arc, "turn_radius": (2.0, 3.0), "arc_angle_deg": (45.0, 180.0), "episode_time_s": (12.0, 18.0)},  # L4
+            {"segment_probs": _s, "turn_radius": (1.0, 3.0), "episode_time_s": (16.0, 24.0)},  # L5: S 字、半径 1m 以上
+            {"segment_probs": _s, "turn_radius": (0.7, 3.0), "episode_time_s": (18.0, 28.0)},  # L6
+            {"segment_probs": _s, "turn_radius": (0.5, 3.0), "episode_time_s": (20.0, 32.0)},  # L7: 半径 0.5m (従来の最小)
+            {"episode_time_s": (24.0, 40.0)},  # L8: 停止を入れる
+            {"episode_time_s": (28.0, 50.0)},  # L9
+            {},  # L10: 従来どおり (30〜60 秒)
+        ]
+
 @configclass
 class K1DribbleTargetEnvCfg_ResumeMature(K1DribbleTargetEnvCfg):
     """Stage2 で既に成熟済み (Level5 到達済み) の checkpoint を、新規プロセスとして
@@ -1260,6 +1307,12 @@ class K1DribbleTargetWalkPhaseEnvCfg(K1DribbleTargetEnvCfg):
         self.curriculum.ball_velocity_tracking_weight = None
         self.curriculum.ball_path_progress_weight = None
         self.curriculum.robot_path_progress_weight = None
+        self.rewards.ball_path_return = None
+        self.curriculum.ball_path_return_weight = None
+        self.terminations.off_path_dribble = None
+        self.events.push_ball = None
+        self.commands.dribble_target.recover_enter_m = None
+        self.commands.dribble_target.generator_levels = None
         self.curriculum.dribble_target_range = None
         # Stage2 で再導入した速度追従報酬のフェードアウトも無効化する。walk-phase では
         # K1FlatEnvCfg 由来の元の重み (track_lin_vel_xy_exp=1.5, track_lin_vel_xy_coarse=2.4,

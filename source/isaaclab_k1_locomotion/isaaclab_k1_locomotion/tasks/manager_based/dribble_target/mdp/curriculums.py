@@ -981,8 +981,9 @@ class dribble_target_range_curriculum(ManagerTermBase):
                 timeout = tm.get_term(timeout_term_name)[finished]
                 lv = cmd.env_level[finished]
                 # 2026-11-04: 生成した軌道 (dense_path のプール) のエピソードは L0 として別に集計する (レベルの形ではないため)
+                # 2026-11-09: レベルごとのプール (cfg.generator_levels) のときは、そのレベルとして数える
                 gen = getattr(cmd, "env_generated", None)
-                if gen is not None:
+                if gen is not None and not getattr(cmd, "pools", None):
                     lv = torch.where(gen[finished], torch.full_like(lv, -1), lv)
                 # 進級判定: 今のレベルの、混合でも折れ線でもないエピソード
                 gate = (lv == self.level) & ~cmd.env_mixed[finished] & ~cmd.env_polyline[finished]
