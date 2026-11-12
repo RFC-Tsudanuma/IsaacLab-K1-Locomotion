@@ -1050,8 +1050,11 @@ class K1DribbleTargetEnvCfg(_WALK_BASE_CFG):
         # 参照速度 0.3m/s・向きはボール → 目標の点。0.15m 未満で戻れた (そこから参照速度に追従)。5 秒以内に戻れないか
         # 2m を超えたら失敗 (off_path_dribble、termination_penalty -300)。以前は外れても目標の点が先へ進み、戻る理由が
         # 無かった (停止点の横で止まって時間切れ・目標の点だけ終点に着く、model_39998 の評価)。
+        # 2026-11-12: 戻れたと判定する距離を 0.15m → 0.25m。0.15m だと戻り中に 1 エピソードで 10〜12 秒 (中央値) を使い、
+        # コースの途中の時間切れが増えた (2026-11-10 の学習の model_39998 を L10 で評価: 成功 0.633、時間切れ 0.295、
+        # 前のモデルは 0.679 / 0.221。時間切れの時点のボールと経路の距離は中央値 約 0.1m)。
         self.commands.dribble_target.recover_enter_m = 0.3
-        self.commands.dribble_target.recover_exit_m = 0.15
+        self.commands.dribble_target.recover_exit_m = 0.25
         self.commands.dribble_target.recover_timeout_s = 5.0
         self.commands.dribble_target.recover_max_m = 2.0
         self.commands.dribble_target.recover_speed = 0.3
