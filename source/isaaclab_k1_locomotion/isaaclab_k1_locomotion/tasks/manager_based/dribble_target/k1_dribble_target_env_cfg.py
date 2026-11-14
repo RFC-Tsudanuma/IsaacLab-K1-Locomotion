@@ -30,6 +30,7 @@ weight=0 → 本番値へフェードインする。Stage 1 の checkpoint を
 from __future__ import annotations
 
 import math
+import os
 
 import isaaclab.sim as sim_utils
 from isaaclab.assets import RigidObjectCfg
@@ -61,6 +62,7 @@ from .mdp.curriculums import (
     modify_reward_weight_linear,
 )
 from .mdp.commands import WaypointPose2dCommandCfg
+from .mdp.events import reset_from_walk_snapshots
 from .mdp.events import (
     apply_ball_damping,
     randomize_ball_damping,
@@ -128,6 +130,10 @@ _BALL_FILTER_PARAMS = {
     "near_distance": 0.35, "far_distance": 2.0, "near_drop_prob": 0.6, "far_drop_prob": 0.05,
 }
 
+
+
+# リポジトリの根 (source/isaaclab_k1_locomotion/isaaclab_k1_locomotion/tasks/manager_based/dribble_target/ の 6 つ上)
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 6))
 
 @configclass
 class K1DribbleTargetPolicyHistoryCfg(K1FlatPolicyHistoryCfg):
@@ -1077,6 +1083,27 @@ class K1DribbleTargetEnvCfg(_WALK_BASE_CFG):
             params={"velocity_range": {"x": (-0.6, 0.6), "y": (-0.6, 0.6)}, "asset_cfg": SceneEntityCfg("soccer_ball")},
         )
 
+        # 2026-11-14: 歩きながらドリブルを始める。推論側では歩行モデル (k1_gating_walk_turn_2026-11-01_v4_5897、mode 0) で
+        # ボールの後ろへ近づき、止まって 1 秒待ってから切り替えている (すぐに切り替えると MuJoCo で転倒した)。待ちを短くするため、
+        # 半分のエピソードを、その歩行モデルで歩いている途中の状態 (scripts/rsl_rl/record_walk_snapshots.py で記録) から始める。
+        # 前回の行動は歩行の最後の行動、歩行の位相は記録した値から (止まっていたら 0)、履歴は最初のフレームで埋める (推論側の on_enter と同じ)。
+        # ボールは、歩行の状態から始めるときはロボットから見て正面 0.6〜1.0 m・±19° (推論ノードの開始窓と同じ)。
+        # 止まった状態から始めるときは従来の分布 (既定の 0.30 m + 0.4〜0.6 m、横 ±0.1 m) をロボットの向きで回す。
+        # ロボットの向きのばらつきは ±0.2 → ±0.5 rad。ボールはロボットの向きに付いてくるので、変わるのは経路の最初の向きとの差。
+        self.events.reset_base.params["pose_range"]["yaw"] = (-0.5, 0.5)
+        self.events.reset_from_walk = EventTerm(
+            func=reset_from_walk_snapshots,
+            mode="reset",
+            params={
+                "snapshot_path": os.path.join(_REPO_ROOT, "logs/rsl_rl/k1_dribble_target/walk_snapshots/walk_snapshots_20261114.pt"),
+                "prob": 0.5,
+                "ball_dist_range": (0.6, 1.0),
+                "ball_bearing_deg": 19.0,
+                "stand_ball_x_range": (0.4, 0.6),
+                "stand_ball_y_range": (-0.1, 0.1),
+            },
+        )
+
         # 2026-11-09: 軌道の難しさのカリキュラム。レベルごとに trajectory_generator の設定を変えたプール (2000 本ずつ) を作り、
         # env のレベル (dribble_target_range_curriculum、進級の規則は従来どおり) のプールから選ぶ。
         # 短い直線 → 緩いカーブ → 急なカーブ・S 字 → 停止 → 全部 (従来の 30〜60 秒)。
@@ -1196,6 +1223,7 @@ class K1DribbleTargetWalkPhaseEnvCfg(K1DribbleTargetEnvCfg):
         self.scene.contact_balls_left = None
         self.scene.contact_balls_right = None
         self.events.reset_ball = None
+        self.events.reset_from_walk = None
         self.events.replan_dribble_path = None
         self.events.randomize_ball_material = None
         self.events.randomize_ball_damping = None

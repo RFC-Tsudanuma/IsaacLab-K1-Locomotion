@@ -22,6 +22,7 @@ _PHASE_FREQ_ATTR = "_phase_freq_per_env"
 _PHASE_FREQ_OFFSET_ATTR = "_phase_freq_offset_per_env"
 _GAIT_PHASE_ATTR = "_gait_phase_left"
 _GAIT_PHASE_STEP_ATTR = "_gait_phase_last_step"
+_GAIT_PHASE_INIT_ATTR = "_gait_phase_init"
 
 
 def randomize_phase_freq(
@@ -138,8 +139,11 @@ def get_gait_phase(
         freq = compute_cmd_phase_freq(env, command_name, low_speed, high_speed, low_freq, high_freq)
         phase.add_(2.0 * math.pi * freq * env.step_dt).remainder_(2.0 * math.pi)
         setattr(env, _GAIT_PHASE_STEP_ATTR, step)
-    # リセット直後の env は位相 0 からエピソードを開始する
-    phase[env.episode_length_buf == 0] = 0.0
+    # リセット直後の env は位相 0 からエピソードを開始する。歩行の状態から始める env (reset_from_walk_snapshots) は、
+    # 記録した歩行の位相から始める (env._gait_phase_init、2026-11-14)
+    start = env.episode_length_buf == 0
+    init = getattr(env, _GAIT_PHASE_INIT_ATTR, None)
+    phase[start] = 0.0 if init is None else init[start]
     return phase
 
 
@@ -466,3 +470,109 @@ def randomize_joint_velocity_limits(
         joint_ids, _ = asset.find_joints(pattern)
         lim = torch.empty(n, 1, device=env.device).uniform_(lo, hi).expand(n, len(joint_ids))
         asset.write_joint_velocity_limit_to_sim(lim, joint_ids=joint_ids, env_ids=env_ids)
+
+
+# ---------------------------------------------------------------------------
+# 歩行の状態からドリブルを始める (2026-11-14)
+# ---------------------------------------------------------------------------
+
+_WALK_SNAP_CACHE_ATTR = "_walk_snapshots"
+WALK_SNAP_PENDING_ATTR = "_walk_snap_pending"
+WALK_SNAP_ACTION_ATTR = "_walk_snap_action"
+
+
+def _load_walk_snapshots(env: "ManagerBasedEnv", path: str) -> dict:
+    snap = getattr(env, _WALK_SNAP_CACHE_ATTR, None)
+    if snap is None:
+        raw = torch.load(path, map_location="cpu")
+        robot = env.scene["robot"]
+        if list(raw["joint_names"]) != list(robot.joint_names):
+            raise ValueError(f"walk snapshots: 関節の並びが違う ({path})")
+        snap = {k: (v.to(env.device) if torch.is_tensor(v) else v) for k, v in raw.items()}
+        snap["n"] = int(snap["height"].shape[0])
+        setattr(env, _WALK_SNAP_CACHE_ATTR, snap)
+        print(f"[reset_from_walk_snapshots] {snap['n']} 個の歩行の状態を読み込んだ: {path}")
+    return snap
+
+
+def reset_from_walk_snapshots(
+    env: "ManagerBasedEnv",
+    env_ids: torch.Tensor,
+    snapshot_path: str,
+    prob: float = 0.5,
+    ball_dist_range: tuple[float, float] = (0.6, 1.0),
+    ball_bearing_deg: float = 19.0,
+    stand_ball_x_range: tuple[float, float] = (0.4, 0.6),
+    stand_ball_y_range: tuple[float, float] = (-0.1, 0.1),
+    robot_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    ball_cfg: SceneEntityCfg = SceneEntityCfg("soccer_ball"),
+):
+    """一部のエピソードを、推論側の歩行モデルで歩いている途中の状態から始める (2026-11-14)。
+
+    reset_base・reset_robot_joints・reset_ball の後に呼ぶ (イベントの登録順)。
+
+    * prob の割合の env: 記録した歩行の状態 (scripts/rsl_rl/record_walk_snapshots.py) を 1 つ選び、
+      高さ・傾き・速度 (向きの座標系)・全関節の角度と角速度を書き込む。位置と向きは reset_base の値のまま。
+      前回の行動は action_manager の reset の後でないと書けないので、env に置いておき
+      WaypointPose2dCommand._resample_command で入れる。歩行の位相は記録した値から始める
+      (止まっていた状態は 0)。ボールはロボットから見て正面 ball_dist_range、方位 ±ball_bearing_deg に置く。
+    * それ以外の env: 止まった状態から (従来どおり)。ボールは「既定の位置 + stand_ball_*_range」をロボットの
+      向きに合わせて回して置く。ロボットの向きが 0 のときは従来の reset_ball とロボットから見て同じ分布。
+    """
+    robot = env.scene[robot_cfg.name]
+    ball = env.scene[ball_cfg.name]
+    dev = env.device
+    env_ids = torch.as_tensor(env_ids, device=dev, dtype=torch.long)
+    n = len(env_ids)
+    if n == 0:
+        return
+    if not hasattr(env, WALK_SNAP_PENDING_ATTR):
+        setattr(env, WALK_SNAP_PENDING_ATTR, torch.zeros(env.num_envs, dtype=torch.bool, device=dev))
+        setattr(env, WALK_SNAP_ACTION_ATTR, torch.zeros(env.num_envs, env.action_manager.total_action_dim, device=dev))
+        setattr(env, _GAIT_PHASE_INIT_ATTR, torch.zeros(env.num_envs, device=dev))
+    pending = getattr(env, WALK_SNAP_PENDING_ATTR)
+    phase_init = getattr(env, _GAIT_PHASE_INIT_ATTR)
+
+    use = torch.rand(n, device=dev) < prob
+    pending[env_ids] = False
+    phase_init[env_ids] = 0.0
+
+    root = robot.data.root_state_w[env_ids].clone()  # reset_base の後の値
+    yaw_q = math_utils.yaw_quat(root[:, 3:7])
+    origin = env.scene.env_origins[env_ids]
+    ball_pos = ball.data.root_state_w[env_ids, :7].clone()
+
+    # 止まった状態から: 従来の分布をロボットの向きで回す
+    st = ~use
+    if st.any():
+        k = int(st.sum())
+        rel = torch.zeros(k, 3, device=dev)
+        rel[:, 0] = ball.data.default_root_state[env_ids[st], 0] + torch.empty(k, device=dev).uniform_(*stand_ball_x_range)
+        rel[:, 1] = ball.data.default_root_state[env_ids[st], 1] + torch.empty(k, device=dev).uniform_(*stand_ball_y_range)
+        rel[:, :2] -= root[st, :2] - origin[st, :2]  # 従来はロボットの位置のばらつきの分だけ相対位置がずれていた
+        ball_pos[st, :2] = root[st, :2] + math_utils.quat_apply(yaw_q[st], rel)[:, :2]
+
+    if use.any():
+        snap = _load_walk_snapshots(env, snapshot_path)
+        ids = env_ids[use]
+        k = len(ids)
+        j = torch.randint(0, snap["n"], (k,), device=dev)
+        yq = yaw_q[use]
+        root_u = root[use]
+        root_u[:, 2] = origin[use, 2] + snap["height"][j]
+        root_u[:, 3:7] = math_utils.quat_mul(yq, snap["tilt_quat"][j])
+        root_u[:, 7:10] = math_utils.quat_apply(yq, snap["lin_vel_h"][j])
+        root_u[:, 10:13] = math_utils.quat_apply(yq, snap["ang_vel_h"][j])
+        robot.write_root_pose_to_sim(root_u[:, :7], env_ids=ids)
+        robot.write_root_velocity_to_sim(root_u[:, 7:13], env_ids=ids)
+        robot.write_joint_state_to_sim(snap["joint_pos"][j], snap["joint_vel"][j], env_ids=ids)
+        getattr(env, WALK_SNAP_ACTION_ATTR)[ids] = snap["last_action"][j]
+        pending[ids] = True
+        phase_init[ids] = torch.where(snap["walking"][j], snap["phase"][j], torch.zeros_like(snap["phase"][j]))
+        d = torch.empty(k, device=dev).uniform_(*ball_dist_range)
+        b = torch.empty(k, device=dev).uniform_(-math.radians(ball_bearing_deg), math.radians(ball_bearing_deg))
+        rel = torch.stack([d * torch.cos(b), d * torch.sin(b), torch.zeros_like(d)], 1)
+        ball_pos[use, :2] = root_u[:, :2] + math_utils.quat_apply(yq, rel)[:, :2]
+
+    ball.write_root_pose_to_sim(ball_pos, env_ids=env_ids)
+    ball.write_root_velocity_to_sim(torch.zeros(n, 6, device=dev), env_ids=env_ids)

@@ -1575,6 +1575,16 @@ class WaypointPose2dCommand(CommandTerm):
         self.last_replan_step[env_ids] = -(10**9)
         if self.cfg.dense_path:
             self._resample_dense(env_ids, wps_all - start_all.unsqueeze(1), cnt_all, start_all)
+        # 歩行の状態から始める env (events.reset_from_walk_snapshots、2026-11-14): 前回の行動を歩行の最後の行動にする。
+        # action_manager の reset (行動を 0 にする) は event の後、command の reset の前なので、ここで入れる。
+        pending = getattr(self._env, "_walk_snap_pending", None)
+        if pending is not None:
+            ids = env_ids[pending[env_ids]]
+            if len(ids) > 0:
+                act = getattr(self._env, "_walk_snap_action")[ids]
+                self._env.action_manager._action[ids] = act
+                self._env.action_manager._prev_action[ids] = act
+                pending[ids] = False
 
     def _resample_dense(self, env_ids: torch.Tensor, rel: torch.Tensor, cnt: torch.Tensor, start: torch.Tensor):
         """dense_path: レベルの形の折れ線を等間隔の点列にして参照速度を付ける。generated_path_prob の割合はプールの軌道にする。"""
