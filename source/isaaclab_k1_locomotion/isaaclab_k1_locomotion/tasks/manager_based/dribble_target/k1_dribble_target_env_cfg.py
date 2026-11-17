@@ -86,6 +86,7 @@ from .mdp.rewards import (
     approach_ball_progress,
     ball_control_radius_penalty,
     ball_path_progress,
+    ball_outward_speed_excess,
     ball_path_return,
     ball_progress_to_target,
     ball_proximity_to_target,
@@ -1075,6 +1076,14 @@ class K1DribbleTargetEnvCfg(_WALK_BASE_CFG):
             func=modify_reward_weight_linear,
             params={"term_name": "ball_path_return", "start_weight": 0.0, "end_weight": 40.0, **_phase2},
         )
+        # 2026-11-17: ボールを経路の外へ強く蹴り出した分に罰 (mdp/rewards.ball_outward_speed_excess)。
+        # model_59997 の L10 の評価で、戻り中に入る瞬間の外向きの速さが 0.4 m/s 以上だと戻れない割合 0.51
+        # (0.1 m/s 未満は 0.06)。しきい値 0.15 m/s を超えた分だけ、比例、戻り中も含めて常にかける。
+        # 再開する学習なので最初から重み -20 (外へ 0.5 m/s で 0.5 秒転がると約 -3.5)。
+        self.rewards.ball_outward_speed = RewTerm(
+            func=ball_outward_speed_excess, weight=-20.0,
+            params={"command_name": "dribble_target", "threshold": 0.15, "on_path_m": 0.05},
+        )
         # 外れた状態を練習するため、6〜12 秒ごとにボールの速度を各軸 ±0.6m/s 変える (向きはランダム)。
         self.events.push_ball = EventTerm(
             func=mdp.push_by_setting_velocity,
@@ -1339,6 +1348,7 @@ class K1DribbleTargetWalkPhaseEnvCfg(K1DribbleTargetEnvCfg):
         self.curriculum.ball_path_progress_weight = None
         self.curriculum.robot_path_progress_weight = None
         self.rewards.ball_path_return = None
+        self.rewards.ball_outward_speed = None
         self.curriculum.ball_path_return_weight = None
         self.terminations.off_path_dribble = None
         self.events.push_ball = None

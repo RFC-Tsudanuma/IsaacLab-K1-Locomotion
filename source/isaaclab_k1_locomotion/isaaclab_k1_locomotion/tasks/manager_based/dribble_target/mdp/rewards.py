@@ -2208,3 +2208,47 @@ def ball_path_return(
     cmd = env.command_manager.get_term(command_name)
     d = (cmd.path_dist - deadband).clamp(min=0.0)
     return _potential_progress(env, "_dribble_prev_ball_path_dist", d, max_progress_per_step)
+
+
+def ball_outward_speed_excess(
+    env: ManagerBasedRLEnv,
+    command_name: str = "dribble_target",
+    threshold: float = 0.15,
+    on_path_m: float = 0.05,
+    back_m: float = 0.5,
+    ball_cfg: SceneEntityCfg = SceneEntityCfg("soccer_ball"),
+) -> torch.Tensor:
+    """ボールを経路の外へ強く蹴り出した分 [m/s] (2026-11-17、罰として負の重みで使う): max(0, v_out - threshold)。
+
+    model_59997 の L10 の評価: 戻り中に入る瞬間の外向きのボールの速さが 0.1 m/s 未満なら戻れない割合 0.06、
+    0.1〜0.2 で 0.11、0.2〜0.4 で 0.27、0.4 以上で 0.51。強く外へ蹴り出した回が失敗の大部分だった。
+    横の速度すべてではなく、しきい値を超えた外向きの分だけに罰をかける (細かな位置の修正は妨げない)。
+
+    基準は経路上でボールに一番近い点の接線 (戻り中に止まる progress の点ではない。止まった点を基準にすると
+    経路に沿って進む速度まで外向きに数えてしまう)。一番近い点は progress の back_m 後ろから
+    progress_search_m 前までの点の中で探す。
+    v⊥ = 接線に垂直なボールの速度 (左が正)。横ずれ (左が正) が |横ずれ| >= on_path_m なら v_out = v⊥ × sign(横ずれ)
+    (経路へ戻る向きは負になり罰なし)。ほぼ経路上 (|横ずれ| < on_path_m) では v_out = |v⊥|
+    (符号だけで決めると、経路の上から横へ蹴り出しても経路をまたぐまで罰がかからないため)。
+    """
+    cmd = env.command_manager.get_term(command_name)
+    n, dev = env.num_envs, env.device
+    ar = torch.arange(n, device=dev)
+    ds = cmd.cfg.dense_spacing
+    last = cmd.path_n - 1
+    lo = int(round(back_m / ds))
+    hi = int(round(cmd.cfg.progress_search_m / ds))
+    cand = cmd.progress.unsqueeze(1) + torch.arange(-lo, hi + 1, device=dev).unsqueeze(0)
+    cand = torch.minimum(cand.clamp(min=0), last.unsqueeze(1))
+    ball = env.scene[ball_cfg.name]
+    b = ball.data.root_pos_w[:, :2]
+    dist = torch.norm(cmd.path_w[ar.unsqueeze(1), cand] - b.unsqueeze(1), dim=2)
+    k = cand[ar, dist.argmin(1)]
+    a = torch.minimum(k, (last - 1).clamp(min=0))
+    t = cmd.path_w[ar, a + 1] - cmd.path_w[ar, a]
+    t = t / torch.norm(t, dim=1, keepdim=True).clamp(min=1e-6)
+    nrm = torch.stack([-t[:, 1], t[:, 0]], dim=1)  # 左向き
+    lat = torch.sum((b - cmd.path_w[ar, k]) * nrm, dim=1)
+    v_perp = torch.sum(ball.data.root_lin_vel_w[:, :2] * nrm, dim=1)
+    v_out = torch.where(lat.abs() < on_path_m, v_perp.abs(), v_perp * torch.sign(lat))
+    return (v_out - threshold).clamp(min=0.0)
