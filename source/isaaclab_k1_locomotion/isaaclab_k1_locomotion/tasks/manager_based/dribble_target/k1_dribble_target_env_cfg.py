@@ -62,7 +62,7 @@ from .mdp.curriculums import (
     modify_reward_weight_linear,
 )
 from .mdp.commands import WaypointPose2dCommandCfg
-from .mdp.events import reset_from_walk_snapshots
+from .mdp.events import push_ball_and_mark, reset_from_walk_snapshots
 from .mdp.events import (
     apply_ball_damping,
     randomize_ball_damping,
@@ -86,7 +86,7 @@ from .mdp.rewards import (
     approach_ball_progress,
     ball_control_radius_penalty,
     ball_path_progress,
-    ball_outward_speed_excess,
+    ball_offpath_touch_dv,
     ball_path_return,
     ball_progress_to_target,
     ball_proximity_to_target,
@@ -1076,17 +1076,23 @@ class K1DribbleTargetEnvCfg(_WALK_BASE_CFG):
             func=modify_reward_weight_linear,
             params={"term_name": "ball_path_return", "start_weight": 0.0, "end_weight": 40.0, **_phase2},
         )
-        # 2026-11-17: ボールを経路の外へ強く蹴り出した分に罰 (mdp/rewards.ball_outward_speed_excess)。
-        # model_59997 の L10 の評価で、戻り中に入る瞬間の外向きの速さが 0.4 m/s 以上だと戻れない割合 0.51
-        # (0.1 m/s 未満は 0.06)。しきい値 0.15 m/s を超えた分だけ、比例、戻り中も含めて常にかける。
-        # 再開する学習なので最初から重み -20 (外へ 0.5 m/s で 0.5 秒転がると約 -3.5)。
-        self.rewards.ball_outward_speed = RewTerm(
-            func=ball_outward_speed_excess, weight=-20.0,
-            params={"command_name": "dribble_target", "threshold": 0.15, "on_path_m": 0.05},
+        # 2026-11-17 の罰 ball_outward_speed (外向きの速さ 0.15 m/s 超、重み -20) は効かず転倒が増えたので使わない
+        # (model_79996: L10・5 秒で成功 0.578→0.536、転倒 0.021→0.049)。
+        # 2026-11-20: 外へずれたボールに触ったステップだけ、外へ押した分に罰・内へ戻した分に報酬
+        # (mdp/rewards.ball_offpath_touch_dv)。model_59997 の診断で、戻りに入ったタッチの 85% は触る前に
+        # ボールがすでに 0.15〜0.3 m 外側にあった。範囲は触る前の |横ずれ| >= 0.15 m、戻り中も含める。
+        # 報酬は 1 ステップあたり 0.5 m/s まで。
+        self.rewards.ball_offpath_touch_out = RewTerm(
+            func=ball_offpath_touch_dv, weight=-5.0,
+            params={"command_name": "dribble_target", "mode": "out", "lat_min": 0.15, "touch_dv": 0.08, "touch_dist": 0.6},
+        )
+        self.rewards.ball_offpath_touch_in = RewTerm(
+            func=ball_offpath_touch_dv, weight=2.5,
+            params={"command_name": "dribble_target", "mode": "in", "lat_min": 0.15, "touch_dv": 0.08, "touch_dist": 0.6, "cap": 0.5},
         )
         # 外れた状態を練習するため、6〜12 秒ごとにボールの速度を各軸 ±0.6m/s 変える (向きはランダム)。
         self.events.push_ball = EventTerm(
-            func=mdp.push_by_setting_velocity,
+            func=push_ball_and_mark,  # push_by_setting_velocity と同じ。押したステップを記録する
             mode="interval",
             interval_range_s=(6.0, 12.0),
             params={"velocity_range": {"x": (-0.6, 0.6), "y": (-0.6, 0.6)}, "asset_cfg": SceneEntityCfg("soccer_ball")},
@@ -1348,7 +1354,8 @@ class K1DribbleTargetWalkPhaseEnvCfg(K1DribbleTargetEnvCfg):
         self.curriculum.ball_path_progress_weight = None
         self.curriculum.robot_path_progress_weight = None
         self.rewards.ball_path_return = None
-        self.rewards.ball_outward_speed = None
+        self.rewards.ball_offpath_touch_out = None
+        self.rewards.ball_offpath_touch_in = None
         self.curriculum.ball_path_return_weight = None
         self.terminations.off_path_dribble = None
         self.events.push_ball = None

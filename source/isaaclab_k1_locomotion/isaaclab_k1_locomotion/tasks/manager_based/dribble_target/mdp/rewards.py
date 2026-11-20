@@ -2252,3 +2252,84 @@ def ball_outward_speed_excess(
     v_perp = torch.sum(ball.data.root_lin_vel_w[:, :2] * nrm, dim=1)
     v_out = torch.where(lat.abs() < on_path_m, v_perp.abs(), v_perp * torch.sign(lat))
     return (v_out - threshold).clamp(min=0.0)
+
+
+class ball_offpath_touch_dv(ManagerTermBase):
+    """外へずれたボールに触ったステップの、経路に垂直な速度の変化 [m/s] (2026-11-20)。
+
+    model_59997 の診断: 戻りに入ったタッチの 85% は、触る前にボールがすでに経路から 0.15〜0.3 m 外側にあった
+    (1000 タッチあたり 61.9、5 cm 未満なら 0.5)。強い蹴り出しより、少しずつ外へずれたボールを戻せないのが原因。
+    そこで、触る前の外へのずれ |横ずれ| >= lat_min のときだけ、触ったステップの Δv⊥ を見る。
+      mode="out": max(0, Δv_out)        外へ押した分 (負の重みで罰)
+      mode="in":  min(max(0, -Δv_out), cap)  内へ戻した分 (正の重みで報酬、1 ステップあたり cap まで)
+    Δv_out = (v_now - v_prev) · n × sign(前のステップの横ずれ)。n は経路上でボールに一番近い点の左向きの法線
+    (ball_outward_speed_excess と同じ探し方)。
+    タッチ = ボールの xy 速度ベクトルの変化の大きさ |Δv| >= touch_dv かつ ボールとロボットの距離 < touch_dist。
+    向きだけ変えるタッチも拾うため速さの差ではなくベクトルの差を使う。数ステップ続く接触を拾うため間隔は空けない。
+    摩擦で自然に落ちる分は |Δv| が小さいので数えない。push_ball_and_mark で押した直後のステップと、リセット直後は外す。
+    戻り中も含める。
+    """
+
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        n, dev = env.num_envs, env.device
+        self.prev_v = torch.zeros(n, 2, device=dev)
+        self.prev_lat = torch.zeros(n, device=dev)
+        self.valid = torch.zeros(n, dtype=torch.bool, device=dev)
+
+    def reset(self, env_ids: Sequence[int] | None = None):
+        if env_ids is None:
+            self.valid[:] = False
+        else:
+            self.valid[env_ids] = False
+
+    def __call__(
+        self,
+        env: ManagerBasedRLEnv,
+        command_name: str = "dribble_target",
+        mode: str = "out",
+        lat_min: float = 0.15,
+        touch_dv: float = 0.08,
+        touch_dist: float = 0.6,
+        cap: float = 0.5,
+        back_m: float = 0.5,
+        ball_cfg: SceneEntityCfg = SceneEntityCfg("soccer_ball"),
+        robot_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    ) -> torch.Tensor:
+        cmd = env.command_manager.get_term(command_name)
+        n, dev = env.num_envs, env.device
+        ar = torch.arange(n, device=dev)
+        ds = cmd.cfg.dense_spacing
+        last = cmd.path_n - 1
+        lo = int(round(back_m / ds))
+        hi = int(round(cmd.cfg.progress_search_m / ds))
+        cand = cmd.progress.unsqueeze(1) + torch.arange(-lo, hi + 1, device=dev).unsqueeze(0)
+        cand = torch.minimum(cand.clamp(min=0), last.unsqueeze(1))
+        ball = env.scene[ball_cfg.name]
+        b = ball.data.root_pos_w[:, :2]
+        dist = torch.norm(cmd.path_w[ar.unsqueeze(1), cand] - b.unsqueeze(1), dim=2)
+        k = cand[ar, dist.argmin(1)]
+        a = torch.minimum(k, (last - 1).clamp(min=0))
+        t = cmd.path_w[ar, a + 1] - cmd.path_w[ar, a]
+        t = t / torch.norm(t, dim=1, keepdim=True).clamp(min=1e-6)
+        nrm = torch.stack([-t[:, 1], t[:, 0]], dim=1)  # 左向き
+        lat = torch.sum((b - cmd.path_w[ar, k]) * nrm, dim=1)
+        v = ball.data.root_lin_vel_w[:, :2]
+        dv = v - self.prev_v
+        dv_out = torch.sum(dv * nrm, dim=1) * torch.sign(self.prev_lat)
+        rb = torch.norm(b - env.scene[robot_cfg.name].data.root_pos_w[:, :2], dim=1)
+        touch = (torch.norm(dv, dim=1) >= touch_dv) & (rb < touch_dist)
+        push_step = getattr(env, "_ball_push_step", None)
+        pushed = (env.common_step_counter - push_step <= 1) if push_step is not None else torch.zeros_like(touch)
+        ok = self.valid & touch & (self.prev_lat.abs() >= lat_min) & ~pushed
+        if mode == "out":
+            r = dv_out.clamp(min=0.0)
+        elif mode == "in":
+            r = (-dv_out).clamp(min=0.0, max=cap)
+        else:
+            raise ValueError(f"ball_offpath_touch_dv: mode は 'out' か 'in' (received {mode})")
+        r = torch.where(ok, r, torch.zeros_like(r))
+        self.prev_v = v.clone()
+        self.prev_lat = lat
+        self.valid[:] = True
+        return r

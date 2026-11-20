@@ -576,3 +576,16 @@ def reset_from_walk_snapshots(
 
     ball.write_root_pose_to_sim(ball_pos, env_ids=env_ids)
     ball.write_root_velocity_to_sim(torch.zeros(n, 6, device=dev), env_ids=env_ids)
+
+
+def push_ball_and_mark(env: ManagerBasedEnv, env_ids: torch.Tensor, velocity_range: dict, asset_cfg: SceneEntityCfg):
+    """push_by_setting_velocity と同じ (2026-11-20)。押した env とステップを env._ball_push_step に記録する。
+
+    rewards.ball_offpath_touch_dv は、ボールの速度が 1 ステップで変わった分でタッチを判定する。この外乱で変わった分を
+    タッチと数えないよう、押した直後のステップを外すために使う。
+    """
+    from isaaclab.envs import mdp as _mdp
+    _mdp.push_by_setting_velocity(env, env_ids, velocity_range, asset_cfg)
+    if not hasattr(env, "_ball_push_step"):
+        env._ball_push_step = torch.full((env.num_envs,), -10, dtype=torch.long, device=env.device)
+    env._ball_push_step[env_ids] = env.common_step_counter
