@@ -1103,3 +1103,103 @@ def log_ball_front_ratio(env: ManagerBasedRLEnv, env_ids: Sequence[int]) -> floa
     steps[env_ids] = 0.0
     env._ball_front_total[env_ids] = 0.0
     return getattr(env, "_ball_front_ratio_last", 0.0)
+
+
+class speed_stage_curriculum(ManagerTermBase):
+    """参照速度の速さのカリキュラム (2026-11-28)。全部の env で 1 つの段 (WaypointPose2dCommand.cfg.speed_stages)。
+
+    * エピソードの開始時に env の段を決める: 今の段が 1 以上なら確率 lower_stage_prob (0.2) で 0〜今の段-1 から一様に
+      選び (env_speed_mixed)、それ以外は今の段。
+    * 判定には、今の段の・下の段から選んでいないエピソードだけを、直近 window (1000) 個使う。転倒 = fall_term_names のどれか。
+    * 段 0 の基準の成功率: 段 0 に min_iterations いて、window 個たまったときの成功率 (再開直後の崩れを含めないため)。
+    * 進級: 今の段に min_iterations 以上いて window 個たまり、成功率 >= promote_ratio (0.9) × 基準 かつ 転倒率 <= max_fall (0.05)。
+    * 降格: 同じ条件で成功率 < demote_success (0.35) なら 1 つ下へ。段が変わったら window を空にする。
+
+    状態は state_dict / load_state_dict で model_*_curriculum.json に保存・復元する。
+    """
+
+    def __init__(self, cfg: CurriculumTermCfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        cmd = env.command_manager.get_term(cfg.params["command_name"])
+        self._n = len(cmd.cfg.speed_stages)
+        self.stage = 0
+        self.ref_success = None
+        self.stage_entry_step = int(env.common_step_counter)
+        self.window = []  # (success, fall) の直近の組
+        self.history = []  # 段の変化 [(iteration, 新しい段)]
+        cmd.env_speed_stage[:] = 0
+        cmd.env_speed_mixed[:] = False
+
+    def state_dict(self) -> dict:
+        return {"stage": self.stage, "ref_success": self.ref_success, "history": self.history}
+
+    def load_state_dict(self, state: dict):
+        self.stage = min(int(state["stage"]), self._n - 1)
+        self.ref_success = state.get("ref_success")
+        self.history = list(state.get("history", []))
+        self.stage_entry_step = int(self._env.common_step_counter)
+        self.window = []
+
+    def _set_stage(self, env: ManagerBasedRLEnv, stage: int, steps_per_iteration: int):
+        self.stage = stage
+        self.stage_entry_step = int(env.common_step_counter)
+        self.window = []
+        self.history.append([int(env.common_step_counter) // steps_per_iteration, stage])
+
+    def __call__(
+        self,
+        env: ManagerBasedRLEnv,
+        env_ids: Sequence[int],
+        command_name: str,
+        success_term_name: str = "ball_reached_target",
+        fall_term_names: tuple[str, ...] = ("base_height", "base_contact"),
+        window: int = 1000,
+        min_iterations: int = 300,
+        steps_per_iteration: int = 48,
+        promote_ratio: float = 0.9,
+        max_fall: float = 0.05,
+        demote_success: float = 0.35,
+        lower_stage_prob: float = 0.2,
+    ) -> dict[str, float]:
+        cmd = env.command_manager.get_term(command_name)
+        if env_ids is not None and len(env_ids) > 0:
+            env_ids = torch.as_tensor(env_ids, device=env.device, dtype=torch.long)
+            finished = env_ids[env.episode_length_buf[env_ids] > 0]
+            if len(finished) > 0:
+                tm = env.termination_manager
+                gate = (cmd.env_speed_stage[finished] == self.stage) & ~cmd.env_speed_mixed[finished]
+                if gate.any():
+                    ids = finished[gate]
+                    succ = tm.get_term(success_term_name)[ids]
+                    fall = torch.zeros_like(succ)
+                    for name in fall_term_names:
+                        fall = fall | tm.get_term(name)[ids]
+                    self.window += list(zip(succ.tolist(), fall.tolist()))
+                    self.window = self.window[-window:]
+            dwell = (int(env.common_step_counter) - self.stage_entry_step) // steps_per_iteration
+            if dwell >= min_iterations and len(self.window) >= window:
+                sr = sum(a for a, _ in self.window) / len(self.window)
+                fr = sum(b for _, b in self.window) / len(self.window)
+                if self.stage == 0 and self.ref_success is None:
+                    self.ref_success = sr
+                if sr < demote_success and self.stage > 0:
+                    self._set_stage(env, self.stage - 1, steps_per_iteration)
+                elif self.stage < self._n - 1 and sr >= promote_ratio * self.ref_success and fr <= max_fall:
+                    self._set_stage(env, self.stage + 1, steps_per_iteration)
+            # 始まるエピソードの段
+            k = len(env_ids)
+            stage = torch.full((k,), self.stage, dtype=torch.long, device=env.device)
+            mixed = torch.zeros(k, dtype=torch.bool, device=env.device)
+            if self.stage > 0:
+                mixed = torch.rand(k, device=env.device) < lower_stage_prob
+                low = torch.randint(0, self.stage, (k,), device=env.device)
+                stage = torch.where(mixed, low, stage)
+            cmd.env_speed_stage[env_ids] = stage
+            cmd.env_speed_mixed[env_ids] = mixed
+        out = {"stage": float(self.stage), "v_max": float(cmd.cfg.speed_stages[self.stage]["v_max"])}
+        if self.window:
+            out["window_success"] = sum(a for a, _ in self.window) / len(self.window)
+            out["window_fall"] = sum(b for _, b in self.window) / len(self.window)
+        if self.ref_success is not None:
+            out["ref_success"] = float(self.ref_success)
+        return out

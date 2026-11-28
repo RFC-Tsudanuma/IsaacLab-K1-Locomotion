@@ -60,6 +60,7 @@ from .mdp.curriculums import (
     log_ball_front_ratio,
     modify_gait_phase_cmd_threshold_linear,
     modify_reward_weight_linear,
+    speed_stage_curriculum,
 )
 from .mdp.commands import WaypointPose2dCommandCfg
 from .mdp.events import push_ball_and_mark, reset_from_walk_snapshots
@@ -86,7 +87,6 @@ from .mdp.rewards import (
     approach_ball_progress,
     ball_control_radius_penalty,
     ball_path_progress,
-    ball_offpath_touch_dv,
     ball_path_return,
     ball_progress_to_target,
     ball_proximity_to_target,
@@ -1078,18 +1078,8 @@ class K1DribbleTargetEnvCfg(_WALK_BASE_CFG):
         )
         # 2026-11-17 の罰 ball_outward_speed (外向きの速さ 0.15 m/s 超、重み -20) は効かず転倒が増えたので使わない
         # (model_79996: L10・5 秒で成功 0.578→0.536、転倒 0.021→0.049)。
-        # 2026-11-20: 外へずれたボールに触ったステップだけ、外へ押した分に罰・内へ戻した分に報酬
-        # (mdp/rewards.ball_offpath_touch_dv)。model_59997 の診断で、戻りに入ったタッチの 85% は触る前に
-        # ボールがすでに 0.15〜0.3 m 外側にあった。範囲は触る前の |横ずれ| >= 0.15 m、戻り中も含める。
-        # 報酬は 1 ステップあたり 0.5 m/s まで。
-        self.rewards.ball_offpath_touch_out = RewTerm(
-            func=ball_offpath_touch_dv, weight=-5.0,
-            params={"command_name": "dribble_target", "mode": "out", "lat_min": 0.15, "touch_dv": 0.08, "touch_dist": 0.6},
-        )
-        self.rewards.ball_offpath_touch_in = RewTerm(
-            func=ball_offpath_touch_dv, weight=2.5,
-            params={"command_name": "dribble_target", "mode": "in", "lat_min": 0.15, "touch_dv": 0.08, "touch_dist": 0.6, "cap": 0.5},
-        )
+        # 2026-11-20 の外へずれたボールに触ったステップの罰・報酬 (mdp/rewards.ball_offpath_touch_dv) は使わない
+        # (model_79996 [2026-11-20_09-24-18]: L10・5 秒で成功 0.578→0.603 だが転倒 0.021→0.035 で採用の基準を超えた)。
         # 外れた状態を練習するため、6〜12 秒ごとにボールの速度を各軸 ±0.6m/s 変える (向きはランダム)。
         self.events.push_ball = EventTerm(
             func=push_ball_and_mark,  # push_by_setting_velocity と同じ。押したステップを記録する
@@ -1136,6 +1126,23 @@ class K1DribbleTargetEnvCfg(_WALK_BASE_CFG):
             {"episode_time_s": (28.0, 50.0)},  # L9
             {},  # L10: 従来どおり (30〜60 秒)
         ]
+
+        # 2026-11-28: 参照速度の速さのカリキュラム (mdp/curriculums.speed_stage_curriculum)。v_max を 0.8 から 1.5 m/s まで
+        # 7 段で上げ、横加速度の上限 a_lat_max と加速度・減速度の上限 a_acc / a_dec も v_max と同じ割合で上げる
+        # (段 0 は従来の 0.8 / 0.25 / 0.4 / 0.5)。全部の env で 1 つの段。参照速度はどの段でも path_speed_profile で作り直す。
+        _vs = (0.8, 0.9, 1.0, 1.1, 1.2, 1.35, 1.5)
+        self.commands.dribble_target.speed_stages = [
+            {"v_max": v, "a_lat_max": round(0.25 * v / 0.8, 4), "a_acc": round(0.4 * v / 0.8, 4), "a_dec": round(0.5 * v / 0.8, 4)}
+            for v in _vs
+        ]
+        # 進級: 直近 1000 エピソード (今の段・下の段から選んでいないもの) の成功率 >= 0.9 × 段 0 の成功率 かつ 転倒 <= 0.05。
+        # 降格: 成功率 < 0.35。各段に最低 300 iteration。20% のエピソードは下の段から一様に選ぶ。
+        self.curriculum.speed_stage = CurrTerm(
+            func=speed_stage_curriculum,
+            params={"command_name": "dribble_target", "success_term_name": "ball_reached_target",
+                    "fall_term_names": ("base_height", "base_contact"), "window": 1000, "min_iterations": 300,
+                    "promote_ratio": 0.9, "max_fall": 0.05, "demote_success": 0.35, "lower_stage_prob": 0.2},
+        )
 
 @configclass
 class K1DribbleTargetEnvCfg_ResumeMature(K1DribbleTargetEnvCfg):
@@ -1354,13 +1361,13 @@ class K1DribbleTargetWalkPhaseEnvCfg(K1DribbleTargetEnvCfg):
         self.curriculum.ball_path_progress_weight = None
         self.curriculum.robot_path_progress_weight = None
         self.rewards.ball_path_return = None
-        self.rewards.ball_offpath_touch_out = None
-        self.rewards.ball_offpath_touch_in = None
         self.curriculum.ball_path_return_weight = None
         self.terminations.off_path_dribble = None
         self.events.push_ball = None
         self.commands.dribble_target.recover_enter_m = None
         self.commands.dribble_target.generator_levels = None
+        self.commands.dribble_target.speed_stages = None
+        self.curriculum.speed_stage = None
         self.curriculum.dribble_target_range = None
         # Stage2 で再導入した速度追従報酬のフェードアウトも無効化する。walk-phase では
         # K1FlatEnvCfg 由来の元の重み (track_lin_vel_xy_exp=1.5, track_lin_vel_xy_coarse=2.4,

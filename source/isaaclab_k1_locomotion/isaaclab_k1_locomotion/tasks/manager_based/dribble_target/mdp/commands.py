@@ -1307,13 +1307,21 @@ def limit_accel_torch(v_cap: torch.Tensor, ds: float, a_acc: float, a_dec: float
     return torch.sqrt(r.flip(1).clamp(min=0.0)).to(v_cap.dtype)
 
 
-def path_speed_profile(points: torch.Tensor, n_pts: torch.Tensor, spacing: float, params: dict) -> tuple[torch.Tensor, torch.Tensor]:
+def path_speed_profile(
+    points: torch.Tensor, n_pts: torch.Tensor, spacing: float, params: dict, hold: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     """等間隔の点列 (n, M, 2) の参照速度 (n, M) と、終点までの時間 (n,) を返す。
 
     trajectory_generator と同じ式: 前方 lookahead_m の最大 |κ| から v = min(v_max, sqrt(a_lat_max / |κ|))、
     始点と終点で 0、加速度 a_acc・減速度 a_dec の台形。曲率は点ごとの向きの変化 ÷ spacing (折れ線の角では大きくなる)。
+    params の v_max / a_lat_max / a_acc / a_dec は数か、env ごとの値 (n,) のテンソル (速さのカリキュラム、2026-11-28)。
+    hold (n, M) を渡すと、停止点 (hold > 0) で速度 0 にし、時間に停止の長さを足す (trajectory_generator と同じ)。
     """
     n, m = points.shape[:2]
+
+    def col(x):
+        return x.view(-1, 1) if torch.is_tensor(x) else x
+
     d = points[:, 1:] - points[:, :-1]
     head = torch.atan2(d[..., 1], d[..., 0])
     dth = torch.atan2(torch.sin(head[:, 1:] - head[:, :-1]), torch.cos(head[:, 1:] - head[:, :-1]))
@@ -1323,12 +1331,20 @@ def path_speed_profile(points: torch.Tensor, n_pts: torch.Tensor, spacing: float
     kappa = kappa * (idx < (n_pts - 1).unsqueeze(1))
     w = max(int(round(params["lookahead_m"] / spacing)), 1)
     look = torch.nn.functional.pad(kappa, (0, w)).unfold(1, w + 1, 1).max(dim=2).values
-    v = torch.clamp(torch.sqrt(params["a_lat_max"] / look.clamp(min=1e-6)), max=params["v_max"])
-    v = torch.where((idx == 0) | (idx >= (n_pts - 1).unsqueeze(1)), torch.zeros_like(v), v)
-    v = limit_accel_torch(v, spacing, params["a_acc"], params["a_dec"])
+    v_max = col(params["v_max"])
+    v = torch.sqrt(col(params["a_lat_max"]) / look.clamp(min=1e-6))
+    v = torch.minimum(v, v_max) if torch.is_tensor(v_max) else v.clamp(max=v_max)
+    zero = (idx == 0) | (idx >= (n_pts - 1).unsqueeze(1))
+    if hold is not None:
+        zero = zero | (hold > 0.0)
+    v = torch.where(zero, torch.zeros_like(v), v)
+    v = limit_accel_torch(v, spacing, col(params["a_acc"]), col(params["a_dec"]))
     vm = (0.5 * (v[:, 1:] + v[:, :-1])).clamp(min=1e-3)
     seg_t = spacing / vm * (idx[:, 1:] < n_pts.unsqueeze(1))
-    return v, seg_t.sum(1)
+    t = seg_t.sum(1)
+    if hold is not None:
+        t = t + hold.sum(1)
+    return v, t
 
 
 class WaypointPose2dCommand(CommandTerm):
@@ -1389,6 +1405,8 @@ class WaypointPose2dCommand(CommandTerm):
         # 停止時間 path_hold。progress = ボールに一番近い点 (前向きにだけ進む)、carrot = 目標の点 (progress + lookahead、
         # 未解除の停止点より先には行かない)。目標の点は waypoints_w[:, 0] に入れ、pos_command_w はそれを返す。
         self.env_generated = torch.zeros(n, dtype=torch.bool, device=dev)  # 生成した軌道 (プール) のエピソード
+        self.env_speed_stage = torch.zeros(n, dtype=torch.long, device=dev)  # 速さのカリキュラムの段 (cfg.speed_stages)
+        self.env_speed_mixed = torch.zeros(n, dtype=torch.bool, device=dev)  # 下の段から選んだ (進級の判定に数えない)
         if cfg.dense_path:
             m = cfg.dense_max_points
             self.path_w = torch.zeros(n, m, 2, device=dev)
@@ -1631,6 +1649,20 @@ class WaypointPose2dCommand(CommandTerm):
                     max=cfg.generated_time_limit_max_s
                 )
                 self.path_length_m[ids_g] = torch.norm(gp[:, 1:] - gp[:, :-1], dim=2).sum(1)
+        if cfg.speed_stages:
+            # 速さのカリキュラム (2026-11-28): env の段の v_max / a_lat_max / a_acc / a_dec で参照速度を作り直す
+            # (プールの speeds は段 0 の値で作ったもの)。停止点はそのまま。生成した軌道は制限時間も作り直す。
+            st = self.env_speed_stage[env_ids].clamp(max=len(cfg.speed_stages) - 1)
+            prm = {"lookahead_m": self.speed_params["lookahead_m"]}
+            for key in ("v_max", "a_lat_max", "a_acc", "a_dec"):
+                tab = torch.tensor([float(x[key]) for x in cfg.speed_stages], device=dev)
+                prm[key] = tab[st]
+            v, t_all = path_speed_profile(pts, n_pts, sp, prm, hold=hold)
+            if gen.any():
+                ids_g = env_ids[gen]
+                self.time_limit_s[ids_g] = (t_all[gen] * cfg.generated_time_limit_scale + cfg.time_limit_margin_s).clamp(
+                    max=cfg.generated_time_limit_max_s
+                )
         self.env_generated[env_ids] = gen
         if not self.pools:
             self.env_polyline[env_ids] = self.env_polyline[env_ids] | gen  # 進級の判定に数えない
@@ -1957,6 +1989,11 @@ class WaypointPose2dCommandCfg(CommandTermCfg):
 
     generated_time_limit_max_s: float = 90.0
     """生成した軌道の制限時間の上限。環境の episode_length_s はこれ以上にしておくこと。"""
+
+    speed_stages: list[dict] | None = None
+    """速さのカリキュラムの段 (2026-11-28)。段ごとに {"v_max", "a_lat_max", "a_acc", "a_dec"}。None なら使わない。
+    指定すると、リセットのたびに env の段 (:attr:`env_speed_stage`、curriculums.speed_stage_curriculum が決める) の値で
+    参照速度と、生成した軌道の制限時間を作り直す。"""
 
     goal_visualizer_cfg: VisualizationMarkersCfg = VisualizationMarkersCfg(
         prim_path="/Visuals/Command/dribble_target",
