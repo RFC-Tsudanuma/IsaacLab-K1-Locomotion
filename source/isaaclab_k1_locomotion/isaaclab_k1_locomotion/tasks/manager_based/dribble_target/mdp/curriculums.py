@@ -1124,7 +1124,9 @@ class speed_stage_curriculum(ManagerTermBase):
         self._n = len(cmd.cfg.speed_stages)
         self.stage = 0
         self.ref_success = None
-        self.stage_entry_step = int(env.common_step_counter)
+        # 段に入った時刻は最初の呼び出しで決める (train.py は再開のとき、この後で common_step_counter を checkpoint の
+        # iteration に合わせるので、ここで決めると最初から最低 iteration 数を満たしてしまう)
+        self.stage_entry_step = None
         self.window = []  # (success, fall) の直近の組
         self.history = []  # 段の変化 [(iteration, 新しい段)]
         cmd.env_speed_stage[:] = 0
@@ -1137,7 +1139,7 @@ class speed_stage_curriculum(ManagerTermBase):
         self.stage = min(int(state["stage"]), self._n - 1)
         self.ref_success = state.get("ref_success")
         self.history = list(state.get("history", []))
-        self.stage_entry_step = int(self._env.common_step_counter)
+        self.stage_entry_step = None
         self.window = []
 
     def _set_stage(self, env: ManagerBasedRLEnv, stage: int, steps_per_iteration: int):
@@ -1162,6 +1164,15 @@ class speed_stage_curriculum(ManagerTermBase):
         lower_stage_prob: float = 0.2,
     ) -> dict[str, float]:
         cmd = env.command_manager.get_term(command_name)
+        now = int(env.common_step_counter)
+        if self.stage_entry_step is None:
+            self.stage_entry_step = now
+        # train.py は再開のとき common_step_counter を checkpoint の iteration に合わせる (環境を作った後)。
+        # 呼び出しの間にステップ数が大きく跳んだら、その分だけ段に入った時刻もずらす (滞在の iteration 数を保つ)。
+        last = getattr(self, "_last_step", None)
+        if last is not None and abs(now - last) > 1000:
+            self.stage_entry_step += now - last
+        self._last_step = now
         if env_ids is not None and len(env_ids) > 0:
             env_ids = torch.as_tensor(env_ids, device=env.device, dtype=torch.long)
             finished = env_ids[env.episode_length_buf[env_ids] > 0]
