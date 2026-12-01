@@ -1718,6 +1718,15 @@ class WaypointPose2dCommand(CommandTerm):
         t = self.path_w[ids, a + 1] - self.path_w[ids, a]
         self.path_tangent[ids] = t / torch.norm(t, dim=1, keepdim=True).clamp(min=1e-6)
         self.ball_vel_dir[ids] = self.path_tangent[ids]
+        if cfg.ball_vel_dir_to_carrot:
+            # 2026-12-02: 戻り中でなくても、ボールの速度の目標の向きをボール → 目標の点 (Pure Pursuit) にする。
+            # 接線のままだと、経路から横にずれても経路と平行に進めば満点で、ずれを戻す理由がなかった。
+            # 目標の点がボールのすぐ近く (終点・停止点の手前) では向きが定まらないので接線のまま。
+            to_c = self.path_w[ids, carrot] - self._tracked_xy()[ids]
+            d = torch.norm(to_c, dim=1, keepdim=True)
+            self.ball_vel_dir[ids] = torch.where(
+                d > cfg.ball_vel_dir_min_dist_m, to_c / d.clamp(min=1e-6), self.path_tangent[ids]
+            )
         # 戻り中: 参照速度は recover_speed、ボールの速度の目標の向きはボール → 目標の点
         rec = self.recovering[ids]
         if rec.any():
@@ -1966,6 +1975,13 @@ class WaypointPose2dCommandCfg(CommandTermCfg):
 
     recover_timeout_s: float = 5.0
     """戻り中がこの時間 [s] 続いたら失敗 (terminations.off_path_dribble)。"""
+
+    ball_vel_dir_to_carrot: bool = False
+    """True: 戻り中でなくても、ボールの速度の目標の向き (rewards.ball_velocity_tracking) をボール → 目標の点にする
+    (2026-12-02)。False は従来どおり経路の接線 (戻り中だけボール → 目標の点)。"""
+
+    ball_vel_dir_min_dist_m: float = 0.1
+    """ball_vel_dir_to_carrot で、ボールと目標の点の距離がこれ未満なら接線を使う (向きが定まらないため)。"""
 
     recover_max_m: float = 2.0
     """戻り中にボールと経路の距離がこの値 [m] を超えたら失敗。"""

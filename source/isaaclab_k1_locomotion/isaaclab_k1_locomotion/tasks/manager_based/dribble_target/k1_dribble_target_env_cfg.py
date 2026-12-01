@@ -1028,6 +1028,9 @@ class K1DribbleTargetEnvCfg(_WALK_BASE_CFG):
             func=modify_reward_weight_linear,
             params={"term_name": "ball_velocity_tracking", "start_weight": 0.0, "end_weight": 5.0, **_phase2},
         )
+        # 2026-12-02: ball_velocity_tracking の目標の向きを、戻り中でなくてもボール → 目標の点にするスイッチ
+        # (commands.dribble_target.ball_vel_dir_to_carrot)。既定 False (19999 からの基準ラン 2026-11-30_14-31-05 と同じ)。
+        # 19999 から比べるランでは --override_json で True にする。
         # 2026-11-05: 経路に沿ってボールが進んだ距離 (1 ステップ分、±0.02m でクランプ)。weight・クランプ・フェードは
         # 外した ball_progress_to_target と同じ (0 → 40)。速度の報酬だけでは歩行モデルから止めて立つ局所解に入った
         # (2026-11-05_08-28-08 で 2077 iteration 成功 0)。

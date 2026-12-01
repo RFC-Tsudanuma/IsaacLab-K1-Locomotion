@@ -2134,6 +2134,7 @@ def ball_velocity_tracking(
     (横に逸れる速度も誤差になる)。停止点の近くでは v_ref = 0 (ボールを止めて待つ)。それ以外は
     下限 ball_ref_speed_min (終点の近くでは下限なし、2026-11-05)。
     軌道に戻る動作の戻り中は、v_ref = recover_speed、向き = ボール → 目標の点 (ball_vel_dir、2026-11-09)。
+    cfg.ball_vel_dir_to_carrot (2026-12-02) なら、戻り中でなくても向き = ボール → 目標の点。
     """
     cmd = env.command_manager.get_term(command_name)
     v = env.scene[ball_cfg.name].data.root_lin_vel_w[:, :2]
