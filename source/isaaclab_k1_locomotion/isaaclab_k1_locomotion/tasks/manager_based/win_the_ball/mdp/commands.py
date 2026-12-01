@@ -171,6 +171,19 @@ class WinTheBallKickDirectionCommand(KickDirectionCommand):
             self.command[env_ids[is_rear], 2] = rear_speed
 
 
+class WinTheBallForwardBiasedKickDirectionCommand(WinTheBallKickDirectionCommand):
+    """Sample forward target speeds preferentially near the upper end."""
+
+    def _resample_command(self, env_ids: torch.Tensor):
+        super()._resample_command(env_ids)
+        relative_angle = self._relative_command_angle(env_ids)
+        front = ~(self._side_mask(relative_angle) | self._rear_mask(relative_angle))
+        if front.any():
+            low, high = self.cfg.target_speed_range
+            samples = torch.rand((int(front.sum()), 2), device=self.device)
+            self.command[env_ids[front], 2] = low + (high - low) * samples.max(dim=1).values
+
+
 class WinTheBallBallFollowVelocityCommand(BallFollowVelocityCommand):
     """側方・後方指令では回り込まず、正面姿勢を保ってボールへ接近する。"""
 

@@ -117,3 +117,82 @@ def kick_success_direction_expansion(
         "rolling_direction_error_deg": rolling_direction_error,
         "heading_halfwidth_deg": math.degrees(halfwidth),
     }
+
+
+def moving_ball_curriculum(
+    env: ManagerBasedRLEnv,
+    env_ids: torch.Tensor,
+    metric_window_episodes: int = 1000,
+    hold_iterations: float = 1000.0,
+    steps_per_iteration: int = 48,
+    qualification_rate: float = 0.9,
+    max_direction_error_deg: float = 15.0,
+    initial_stage: int = 0,
+    grace_iterations: float = 0.0,
+) -> dict[str, float]:
+    """Unlock and advance incoming-ball speed using completed eligible episodes.
+
+    ``initial_stage`` (0-5) starts at that stage (incoming speed 0.2 * stage m/s), e.g. when resuming.
+    ``grace_iterations`` keeps the hold alive through brief dips below ``qualification_rate``: the hold
+    restarts only after the criterion has not been met for longer than this many iterations
+    (0 = restart on any dip).
+    """
+    if metric_window_episodes <= 0 or hold_iterations <= 0 or steps_per_iteration <= 0:
+        raise ValueError("metric window, hold iterations and steps per iteration must be positive")
+    if grace_iterations < 0:
+        raise ValueError(f"grace_iterations must be non-negative: {grace_iterations}")
+    if not 0.0 <= qualification_rate <= 1.0 or max_direction_error_deg < 0:
+        raise ValueError("invalid moving-ball success criteria")
+    if initial_stage not in range(6):
+        raise ValueError(f"moving-ball initial_stage must be 0-5: {initial_stage}")
+    state = getattr(env, "_win_ball_moving_curriculum", None)
+    if state is None:
+        state = {"stage": initial_stage, "history": deque(maxlen=metric_window_episodes), "hold_start": None}
+        env._win_ball_moving_curriculum = state
+
+    direction_state = getattr(env, "_win_ball_direction_curriculum", None)
+    eligible_ids = env_ids[env.episode_length_buf[env_ids] > 0]
+    kick = getattr(env, "_kick_latch_state", None)
+    episode_stage = getattr(env, "_win_ball_episode_moving_stage", None)
+    if kick is not None and episode_stage is not None and len(eligible_ids):
+        if state["stage"] == 0:
+            command = env.command_manager.get_term("kick_direction")
+            eligible = command._is_rear_command[eligible_ids] & (episode_stage[eligible_ids] == 0)
+            if direction_state is None or direction_state["stage"] < 2:
+                eligible = torch.zeros_like(eligible)
+        else:
+            eligible = episode_stage[eligible_ids] == state["stage"]
+        ids = eligible_ids[eligible]
+        success = kick["kick_done"][ids] & (
+            torch.rad2deg(kick["tau_direction_frozen"][ids]).abs() <= max_direction_error_deg
+        )
+        state["history"].extend(success.detach().cpu().tolist())
+
+    history = state["history"]
+    rate = sum(history) / len(history) if history else 0.0
+    qualified = len(history) == metric_window_episodes and rate >= qualification_rate
+    iteration = env.common_step_counter / steps_per_iteration
+    if qualified:
+        state["last_qualified"] = iteration
+        if state["hold_start"] is None:
+            state["hold_start"] = iteration
+    elif state["hold_start"] is not None and iteration - state.get("last_qualified", iteration) > grace_iterations:
+        state["hold_start"] = None
+    held = iteration - state["hold_start"] if state["hold_start"] is not None else 0.0
+    if held >= hold_iterations and state["stage"] < 5:
+        state["stage"] += 1
+        history.clear()
+        state["hold_start"] = None
+        state.pop("last_qualified", None)
+        held = 0.0
+        rate = 0.0
+        qualified = False
+
+    return {
+        "stage": float(state["stage"]),
+        "incoming_speed_mps": 0.2 * state["stage"],
+        "eligible_episodes": float(len(history)),
+        "success_rate": rate,
+        "held_iterations": held,
+        "conditions_met": float(qualified),
+    }

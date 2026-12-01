@@ -9,6 +9,25 @@ import math
 import torch
 
 from ...walk_kick.mdp.kick_state import _foot_body_ids, kick_state
+from ...walk_kick.mdp.rewards import kick_velocity_scaled
+
+
+def forward_weighted_kick_velocity(
+    env, r_stance: float, alpha: float, v_thresh: float,
+    sigma_direction: float = 0.35, sigma_velocity: float = 0.35,
+) -> torch.Tensor:
+    """Increase target-speed matching reward for faster forward commands."""
+    reward = kick_velocity_scaled(
+        env, r_stance=r_stance, alpha=alpha, v_thresh=v_thresh,
+        sigma_direction=sigma_direction, sigma_velocity=sigma_velocity,
+    )
+    command = env.command_manager.get_term("kick_direction")
+    front = ~(command._is_side_command | command._is_rear_command)
+    low, high = command.cfg.target_speed_range
+    if high <= low:
+        raise ValueError("target_speed_range must have a positive width")
+    relative_speed = ((command.command[:, 2] - low) / (high - low)).clamp(0.0, 1.0)
+    return reward * (1.0 + front.float() * relative_speed)
 
 
 def quick_accurate_kick(

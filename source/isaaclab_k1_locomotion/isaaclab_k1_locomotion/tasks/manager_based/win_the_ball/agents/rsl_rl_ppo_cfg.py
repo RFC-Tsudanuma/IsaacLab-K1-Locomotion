@@ -19,6 +19,8 @@ class K1WinTheBallKickPPORunnerCfg(K1WalkKickPPORunnerCfg):
 
         self.experiment_name = "k1_win_the_ball_kick"
         self.max_iterations = 20000
+        # 34117 iter で起きたアクション発散 (action_rate_l2 ≈ -4e5) の再発防止。scale 0.5 で ±5 rad 相当なので通常動作には効かない
+        self.clip_actions = 10.0
 
 
 @configclass

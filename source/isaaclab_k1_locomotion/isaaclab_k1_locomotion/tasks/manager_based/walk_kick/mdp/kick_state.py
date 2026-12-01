@@ -51,6 +51,15 @@ _ATTR = "_kick_latch_state"
 _TOUCH_DV_THRESH = 0.15
 _TOUCH_REFRACTORY_STEPS = 5
 
+
+def _moving_ball_touch(velocity_change, left_history, right_history, just_reset):
+    if left_history is None or right_history is None:
+        raise RuntimeError("moving-ball kick detection requires filtered foot-ball contact history")
+    contact = (left_history.norm(dim=-1).amax(dim=(1, 2, 3)) > 0.1) | (
+        right_history.norm(dim=-1).amax(dim=(1, 2, 3)) > 0.1
+    )
+    return contact & (velocity_change > _TOUCH_DV_THRESH) & ~just_reset
+
 # --------------------------------------------------------------------------- #
 # init_side (overshoot 判定の基準側) を確定させる横距離の閾値 [m]
 #
@@ -139,6 +148,7 @@ def kick_state(
     track_ball: bool = False,
     v_thresh_target_frac: float = 0.0,
     v_thresh_floor: float = 0.0,
+    require_moving_ball_contact: bool = False,
     r_max: float | None = None,
     orbit_beta: float = 0.6,
     overshoot_margin: float = 0.0,
@@ -506,6 +516,17 @@ def kick_state(
     # ------------------------------------------------------------------ #
     dv = v_ball - state["prev_v_ball"]
     touched = (dv > _TOUCH_DV_THRESH) & (state["touch_refractory"] == 0) & (~just_reset)
+    if require_moving_ball_contact:
+        if "prev_ball_vel_xy" not in state:
+            state["prev_ball_vel_xy"] = ball_vel.clone()
+        state["prev_ball_vel_xy"][just_reset] = ball_vel[just_reset]
+        velocity_change = (ball_vel - state["prev_ball_vel_xy"]).norm(dim=-1)
+        state["prev_ball_vel_xy"] = ball_vel.clone()
+        moving = env._win_ball_episode_moving_stage > 0
+        left = env.scene.sensors["contact_balls_left"].data.force_matrix_w_history
+        right = env.scene.sensors["contact_balls_right"].data.force_matrix_w_history
+        moving_touch = _moving_ball_touch(velocity_change, left, right, just_reset)
+        touched = torch.where(moving, moving_touch & (state["touch_refractory"] == 0), touched)
 
     # 足リンクの位置。d_sole_to_ball と接触時足高さの両方で使う。
     foot_ids = _foot_body_ids(env, robot)
@@ -650,6 +671,8 @@ def kick_state(
     state["v_thresh_eff"] = v_thr if torch.is_tensor(v_thr) else torch.full_like(v_ball, v_thr)
 
     trigger = (v_ball > v_thr) & (~state["kick_done"])
+    if require_moving_ball_contact:
+        trigger &= ~moving | moving_touch
 
     if trigger.any():
         # τ_direction: ボールの飛翔方向と蹴り方向の角度誤差 [rad]

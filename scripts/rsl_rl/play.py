@@ -56,6 +56,18 @@ parser.add_argument(
         "per episode from the task's target_speed_range."
     ),
 )
+parser.add_argument(
+    "--ball_speed",
+    type=float,
+    default=None,
+    help="win_the_ball only: speed [m/s] of the ball rolled toward the robot (0 = static ball).",
+)
+parser.add_argument(
+    "--moving_ball_prob",
+    type=float,
+    default=None,
+    help="win_the_ball only: fraction of episodes whose ball is rolled (training uses 0.5).",
+)
 # append RSL-RL cli arguments
 cli_args.add_rsl_rl_args(parser)
 # append AppLauncher cli args
@@ -399,6 +411,24 @@ def _apply_kick_speed(env_cfg, speed: float) -> None:
         )
 
 
+def _apply_moving_ball(env_cfg, speed: float | None, prob: float | None) -> None:
+    """win_the_ball の転がる球の速度と割合を上書きする。"""
+    reset_ball = getattr(env_cfg.events, "reset_ball", None)
+    if reset_ball is None or "incoming_speed_mps" not in reset_ball.params:
+        raise ValueError(
+            f"--ball_speed / --moving_ball_prob are only supported for win_the_ball Play tasks "
+            f"(the task '{args_cli.task}' has no moving-ball spawn)."
+        )
+    if speed is not None:
+        reset_ball.params["incoming_speed_mps"] = speed
+    if prob is not None:
+        reset_ball.params["moving_probability"] = prob
+    print(
+        f"[INFO] moving ball: speed={reset_ball.params['incoming_speed_mps']} m/s, "
+        f"prob={reset_ball.params['moving_probability']}"
+    )
+
+
 @hydra_task_config(args_cli.task, args_cli.agent)
 def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
     """Play with RSL-RL agent."""
@@ -419,6 +449,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     if args_cli.kick_speed is not None:
         _apply_kick_speed(env_cfg, args_cli.kick_speed)
+    if args_cli.ball_speed is not None or args_cli.moving_ball_prob is not None:
+        _apply_moving_ball(env_cfg, args_cli.ball_speed, args_cli.moving_ball_prob)
 
     # specify directory for logging experiments
     log_root_path = os.path.join("logs", "rsl_rl", agent_cfg.experiment_name)

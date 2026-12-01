@@ -5,9 +5,8 @@
 
 """1対1ボール奪取へ向けた段階学習環境。
 
-この段階では相手ロボットを置かず、ロボット正面の1 m幅の矩形領域にある静止球を
-指定方向へ蹴る。観測・報酬・コマンド・行動空間は ``walk_kick`` と同一に保つため、
-既存の ``k1_walk_kick_360`` checkpointをそのまま初期値にできる。
+相手ロボットを置かず、前方の静止球から始め、後方キックの習得後に
+正面へ転がる球を段階的に導入する。観測と行動の形状は ``walk_kick`` と共通。
 """
 
 import math
@@ -154,6 +153,8 @@ class K1WinTheBallKickEnvCfg(K1WalkKickEnvCfg):
 
         _apply_front_rectangle_ball_spawn(self)
         _apply_directional_kick_setup(self)
+        self.commands.kick_direction.class_type = mdp.WinTheBallForwardBiasedKickDirectionCommand
+        self.rewards.kick_velocity_scaled.func = mdp.forward_weighted_kick_velocity
         self.commands.kick_direction.ranges.heading = (-math.pi / 4, math.pi / 4)
         self.curriculum.direction_expansion = CurrTerm(
             func=mdp.kick_success_direction_expansion,
@@ -170,6 +171,29 @@ class K1WinTheBallKickEnvCfg(K1WalkKickEnvCfg):
                 "rear_halfwidth": math.pi,
             },
         )
+        self.scene.lazy_sensor_update = False
+        self.scene.contact_balls_left.history_length = self.decimation
+        self.scene.contact_balls_right.history_length = self.decimation
+        self.terminations.kick_finished.params["track_ball"] = True
+        self.terminations.kick_finished.params["require_moving_ball_contact"] = True
+        self.commands.base_velocity.track_ball = True
+        self.curriculum.moving_ball = CurrTerm(
+            func=mdp.moving_ball_curriculum,
+            params={
+                "metric_window_episodes": 1000,
+                # 静止球の後方キック成功率は 0.83 前後で安定するため 0.8 / 500 iter に緩和
+                "hold_iterations": 500.0,
+                "steps_per_iteration": 48,
+                "qualification_rate": 0.8,
+                "max_direction_error_deg": 15.0,
+                "initial_stage": 0,
+                # 成功率 0.8 前後の窓の揺らぎ (実測 1〜4 iter) で維持がリセットされないようにする
+                "grace_iterations": 10.0,
+            },
+        )
+        # 転がる球で物理が破綻したときの異常速度だけを止める安全柵 (正常な球速は ±10 m/s 未満)
+        self.observations.policy.ball_vel.clip = (-10.0, 10.0)
+        self.observations.critic.ball_vel.clip = (-10.0, 10.0)
 
 
 @configclass
@@ -186,6 +210,11 @@ class K1WinTheBallKickEnvCfg_PLAY(K1WinTheBallKickEnvCfg):
         self.events.push_robot = None
         self.commands.kick_direction.ranges.heading = (-math.pi, math.pi)
         self.curriculum.direction_expansion = None
+        self.curriculum.moving_ball = None
+        # カリキュラムを切るとボールが静止したままになるので、学習と同じ転がし方を固定値で再現する
+        # (play.py の --ball_speed / --moving_ball_prob で上書き可)
+        self.events.reset_ball.params["incoming_speed_mps"] = 0.4
+        self.events.reset_ball.params["moving_probability"] = 0.5
 
 
 @configclass

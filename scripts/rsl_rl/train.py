@@ -35,6 +35,13 @@ parser.add_argument(
     help="Initial direction curriculum stage for tasks that support staged direction expansion.",
 )
 parser.add_argument(
+    "--moving_ball_stage",
+    type=int,
+    choices=range(6),
+    default=None,
+    help="win_the_ball only: initial moving-ball curriculum stage (incoming speed 0.2 * stage m/s).",
+)
+parser.add_argument(
     "--load_pretrained", type=str, default=None,
     help="Path to a pretrained checkpoint (.pt) to initialize weights (strict=False, for transfer learning)."
 )
@@ -177,6 +184,16 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             )
         direction_expansion.params["initial_stage"] = args_cli.curriculum_stage
         print(f"[INFO]: Initial direction curriculum stage: {args_cli.curriculum_stage}")
+
+    if args_cli.moving_ball_stage is not None:
+        moving_ball = getattr(getattr(env_cfg, "curriculum", None), "moving_ball", None)
+        if moving_ball is None or "initial_stage" not in moving_ball.params:
+            raise ValueError(f"Task '{args_cli.task}' does not support --moving_ball_stage.")
+        moving_ball.params["initial_stage"] = args_cli.moving_ball_stage
+        print(
+            f"[INFO]: Initial moving-ball curriculum stage: {args_cli.moving_ball_stage} "
+            f"({0.2 * args_cli.moving_ball_stage:.1f} m/s)"
+        )
 
     # set the environment seed
     # note: certain randomizations occur in the environment initialization so we set the seed here
