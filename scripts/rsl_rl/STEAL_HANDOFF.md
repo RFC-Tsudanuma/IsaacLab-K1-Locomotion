@@ -718,7 +718,7 @@ uv run python convert_steal_to_hist.py --src logs/rsl_rl/k1_steal_dir/2026-12-04
 
 run はローカル `logs/rsl_rl/k1_steal_dir/2026-12-0{3,4}_*_{sc1_fwd10,sc2_base,sc3_easy_fwd10,sc4_easy_base,sc3b_fwd10,sc4b_base,sc5_easy_tf10,sc6_easy_sf10,sc7b_sf10,sc8b_sf10,sc7c_sf10,sc9_fell2}`。
 
-## 2 つの蹴りの使い分け (2026-12-04〜05): 1 つの生徒には入らない → ノードで 2 つのモデルを切り替える (launch 既定は無効)
+## 2 つの蹴りの使い分け (2026-12-04〜05): 1 つの生徒には入らない → ノードで 2 つのモデルを切り替える (2026-12-06 から launch の既定で有効)
 
 狙い (ユーザー): 出す側の反対から入るときは足を前へ出して押し出す蹴り (`sc9_fell2`)、出す側から入るときは現行の横へ払う蹴り (t7 / s9)。
 
@@ -773,10 +773,10 @@ uv run python export_steal_hist_policy.py --checkpoint <run>/model_1000.pt --run
 成果物: `frozen_policies/best_steal_hist/{teacher_sc9_fell2_11498.pt, student_s15_far_1000.pt, steal_hist_s15_far_1000.onnx}`、booster `assets/k1_steal_hist_2026-12-05_s15_far_1000.onnx`。
 run は `logs/rsl_rl/k1_steal_hist/2026-12-0{4,5}_*_{s12_mix,s13_far,s14_latch,s15_far_tinit}`。
 
-### ノード (booster_k1_locomotion `1974f8a`、既定は無効)
+### ノード (booster_k1_locomotion `1974f8a` + `22b54c3`、launch の既定で有効)
 
-- `steal_far_model_path` (空 = 無効、launch 引数あり) / `steal_far_sector_deg` (既定 `[-120, 30]`、ノードのパラメータのみ)。入出力の形が `steal_model_path` と違えば起動時に例外。
+- `steal_far_model_path` (launch 既定 = s15_far、空 = 無効) / `steal_far_sector_deg` (既定 `[-120, 30]`、ノードのパラメータのみ)。`steal_opp_line` = false なら読み込まない。入力の形が `steal_model_path` と違えば警告して使わない (旧モデルへ差し替えても起動できる)。
 - `steal_update_dir` の起動 tick (目標方向と左右反転を決める所) で方位を計算して `steal_far_` を決め、`steal_step` で session を選ぶ。履歴・反転は共通。
 - 起動ごとにログ `[steal] robot bearing %+.0f deg -> far-side / default model`。
-- 確認済み: ビルド、2 つ目のモデルの読み込み、形の違うモデルの拒否。方位の符号と切り替わりの実動作は MuJoCo でユーザーが確認する担当 (2026-12-06 に「良い」との判断でコミット)。
-- 有効化: launch に `steal_far_model_path:=$(ros2 pkg prefix booster_k1_locomotion)/share/booster_k1_locomotion/assets/k1_steal_hist_2026-12-05_s15_far_1000.onnx`。
+- 確認済み: ビルド、2 つ目のモデルの読み込み、形の違うモデルと steal_opp_line = false で使わないこと。方位の符号と切り替わりの実動作は MuJoCo でユーザーが確認する担当 (2026-12-06 に「良い」との判断でコミット)。
+- s9 だけに戻す: launch に `steal_far_model_path:=''`。
