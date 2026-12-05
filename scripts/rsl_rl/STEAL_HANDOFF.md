@@ -660,3 +660,123 @@ near (出す側にロボット)、静止 / 動く敵 1.0 m/s / 試合条件。�
 - 上位で選べるなら、敵の正面側 (ボールを挟んで敵と向かい合う側) から入る。立ち位置別の表のとおり奪取率も時間も良い。
 - run: vast `/workspace/steal_hist/scripts/rsl_rl/logs/rsl_rl/k1_steal_hist/*_{k1_wait4,k2_tspeed,k5_fwd,k6_fwd10,k8_fwd10b,k9_sfwd10,k12_fell2,k13_fwd10_fell2,k15_time3_fell2,k17_fwd10_fell2c}`、
   ローカル `logs/rsl_rl/k1_steal_hist/*_{k3_nofnb,k4_wait10,k7_all,k10_fwd10_fell2,k11_fwd10_fell4,k14_fwd20_fell4,k16_time6_fell2}`。
+
+## 蹴り方が固まる前から学習し直す実験 (2026-12-03〜04): 歩いたまま前へ押し出す蹴りになり、出す側を「ロボットの反対側」にすれば 0.4〜0.55 s 速い
+
+依頼は「追加学習だと蹴り方が変わらないので、固まる前 (スクラッチ) から学習して、足を前に出したタイミングで横に振る蹴りが出るかを見る」。
+全て MLP の `Isaac-StealDir-K1-v0` (1 GPU 2048 env で 3.5 s/iter)。評価は `convert_steal_to_hist.py` で履歴版に変換 (actor 出力は同一) して、
+教師と同じ `eval_steal.py --task Isaac-StealHist-K1-Play-v0 --mirror full_opp env.commands.steal.obs_degrade_prob=0.0` (1024 env × 1500 step)。
+
+### 結論
+
+- 出てきた蹴りは「横へ払う」ではなく **「歩いたまま、胴体の前 0.27〜0.30 m で触れて前へ押し出す」**。ボール 0.5 m 以内 → 触れるまで 0.17〜0.25 s (教師 t7 は 0.6〜0.9 s)、触れた瞬間の胴体 1.1〜1.2 m/s。
+- この蹴りは **出す側がロボットの反対側 (`--node_dir opp_far`) のときだけ速い**。ロボットがいる側へ出す (`opp_near` = 現行ノード) と、ボールの向こうまで回り込むので教師より遅く、動く敵・試合は 10pt 低い。
+- 転倒の罰 2 倍 (`sc9_fell2`) で転倒は教師並み以下になり、速さは残った。
+
+| opp_far | 教師 t7@46200 | sc7c_sf10@11498 | **sc9_fell2@11498** |
+|---|---|---|---|
+| 静止: 奪取 / 奪取まで / 転倒 | 91.1% / 2.66 s / 2.4% | 94.4% / 2.10 s / 3.0% | 93.5% / 2.18 s / 1.5% |
+| 動く敵 (1.0 m/s) | 85.8% / 2.98 s / 3.7% | 84.3% / 2.32 s / 5.3% | 82.3% / 2.44 s / 2.8% |
+| 試合条件 [転倒 回/分] | 53.2% / 3.43 s / 0.68 | 61.9% / 3.00 s / 0.89 | 57.6% / 3.04 s / 0.62 |
+
+| opp_near (現行ノードの決め方) | 教師 t7@46200 | sc7c_sf10@11498 | sc9_fell2@11498 |
+|---|---|---|---|
+| 静止 | 90.9% / 2.78 s / 2.1% | 90.8% / 3.00 s / 2.3% | 84.4% / 3.12 s / 1.4% |
+| 動く敵 | 85.7% / 3.08 s / 4.1% | 77.2% / 3.30 s / 4.5% | 69.7% / 3.47 s / 3.0% |
+| 試合条件 | 54.2% / 3.58 s / 0.54 | 47.3% / 3.92 s / 0.61 | 40.6% / 4.11 s / 0.51 |
+
+- 開始位置別 (sc9、静止、ボールから見たロボットの方位、出す側が +): −180〜0° は 90〜95%・2.1〜2.5 s、+60〜120° は 72〜82%・3.3〜3.6 s。
+- `sc8b_sf10`@10497 (段階 A を 7498 まで回してから移行) も opp_far で 93.5% / 2.11 s、82.1% / 2.33 s、59.4% / 3.01 s [0.98] と sc7b/sc7c と同じ = 再現する。
+- **未確認**: 観測劣化つきの生徒への蒸留、MuJoCo / 実機、ノードの出す側を反対側に変えたときの試合全体への影響。採用するには `steal_opp_line` の左右の決め方を「ロボットの反対側」に変える必要がある。
+
+### 手順 (うまくいった経路)
+
+```bash
+# 段階 A (蹴りの発見、易しい条件 = 最初の Steal v5 スクラッチに近い報酬、試合条件なし)。COMMON は全段階共通
+COMMON="env.commands.steal.obs_degrade_prob=0.0 env.commands.steal.target_mode=opp_line env.rewards.timeout.weight=-60.0 env.commands.steal.move_speed_limit=1.6"
+EASY="env.commands.steal.match_enable=false env.rewards.fell.weight=-200.0 env.rewards.no_foot.weight=-20.0 \
+  env.rewards.flat_orientation_l2.weight=0.0 env.rewards.ang_vel_xy_l2.weight=0.0 env.rewards.base_ang_acc_l2.weight=0.0 env.rewards.base_lin_acc_l2.weight=0.0 \
+  env.rewards.joint_residual_l2.weight=-0.05 env.rewards.walk_command_rate_l2.weight=-0.05"
+# A1 sc3_easy_fwd10: スクラッチ 1500 iter、wrong_dir -20、touch_forward 10
+uv run train.py --task Isaac-StealDir-K1-v0 --headless --num_envs 2048 --run_name sc3_easy_fwd10 --max_iterations 1500 $COMMON $EASY env.rewards.wrong_dir.weight=-20.0 env.rewards.touch_forward.weight=10.0
+# A2 sc6_easy_sf10: A1@1499 から 6000 iter、wrong_dir -60 に戻し、加点は奪取成立時だけ (steal_forward 10、touch_forward 0)
+uv run train.py ... --run_name sc6_easy_sf10 --max_iterations 6000 --resume --load_run <A1> --checkpoint model_1499.pt --reset_noise_std 0.2 $COMMON $EASY env.rewards.wrong_dir.weight=-60.0 env.rewards.steal_forward.weight=10.0
+# 段階 B sc7b_sf10: A2@5500 から、教師 t7 と同じ条件 (既定の報酬 + 試合条件 + 敵 1.6 m/s) で 3000 iter
+uv run train.py ... --run_name sc7b_sf10 --max_iterations 3000 --resume --load_run <A2> --checkpoint model_5500.pt --reset_noise_std 0.2 $COMMON env.commands.steal.move_speed_max=1.6 env.rewards.steal_forward.weight=10.0
+# 段階 C sc9_fell2: B@8499 から転倒の罰 2 倍で 3000 iter (対照 sc7c_sf10 は罰そのまま)
+uv run train.py ... --run_name sc9_fell2 --max_iterations 3000 --resume --load_run <B> --checkpoint model_8499.pt --reset_noise_std 0.12 $COMMON env.commands.steal.move_speed_max=1.6 env.rewards.steal_forward.weight=10.0 env.rewards.fell.weight=-3200.0
+# 評価用に履歴版へ変換
+uv run python convert_steal_to_hist.py --src logs/rsl_rl/k1_steal_dir/2026-12-04_05-46-32_sc9_fell2/model_11498.pt --dst <hist ckpt>
+```
+
+### うまくいかなかったこと (やり直さなくて良い)
+
+- **最初から教師 t7 の条件でスクラッチ** (`sc1_fwd10` / `sc2_base`): 350 iter で奪取 0.3〜0.5%、行動ノイズが 0.50→0.21 に縮んで時間切れ 46% → 停止。転倒 −1600 と揺れの罰が探索を潰す。
+- **段階 A を 1500 iter で切って段階 B へ** (`sc3b_fwd10` / `sc4b_base`): 段階 A の決定論の奪取率が 14〜18% のうちに条件を上げたので伸びない (13.8% で横ばい / 加点なしは時間切れ 51% に崩れた)。段階 A は決定論の静止奪取率が教師並み (約 90%) になるまで回す。
+- **`touch_forward` (触れた瞬間に払う) のまま続ける** (`sc5_easy_tf10`@5500): 出す側から入る配置で方向違いが 15% 残る (奪取 68%)。方向違いでも前で触れば加点が入るため。`steal_forward` (成立時だけ) なら同じ時点で 89%。
+- 加点なしのスクラッチ (`sc4_easy_base`) は胴体の横で触る蹴り (前方 −0.02 m) になり、1500 iter で奪取 18%・時間切れ 46%。長くは回していない (GPU 2 台のため打ち切り) ので、加点なしで別の蹴りが出るかは未確認。
+
+run はローカル `logs/rsl_rl/k1_steal_dir/2026-12-0{3,4}_*_{sc1_fwd10,sc2_base,sc3_easy_fwd10,sc4_easy_base,sc3b_fwd10,sc4b_base,sc5_easy_tf10,sc6_easy_sf10,sc7b_sf10,sc8b_sf10,sc7c_sf10,sc9_fell2}`。
+
+## 2 つの蹴りの使い分け (2026-12-04〜05): 1 つの生徒には入らない → ノードで 2 つのモデルを切り替える (launch 既定は無効)
+
+狙い (ユーザー): 出す側の反対から入るときは足を前へ出して押し出す蹴り (`sc9_fell2`)、出す側から入るときは現行の横へ払う蹴り (t7 / s9)。
+
+### 結論
+
+- **案 2 (2 つの教師を 1 つの生徒へ蒸留) は不可。** 蹴り方を決める情報が生徒の入力に無く、両側とも s9 より大きく落ちる。
+- **案 1 (ノードで切り替え) を実装。** 起動 tick に、ボールから見たロボットの方位 (ボール→敵 = 0°、出す側が +、`eval_steal.py` の `start_sg` と同じ) が
+  `steal_far_sector_deg` = [−120°, +30°) なら、その起動中は 2 つ目のモデル `steal_far_model_path` (生徒 `s15_far_tinit`@1000) を使う。他は s9。
+  半平面 (−180°〜0°) ではなくこの範囲なのは、敵の正反対 (±180° 付近) では s9 の方が奪取率が高いため (下の立ち位置別)。
+
+生徒どうしの比較 (観測劣化あり、左右反転つき、1024 env × 1500 step、奪取% / 奪取まで / 転倒%、試合は [転倒/分]):
+
+| | s9 (現行) | `s15_far_tinit`@1000 | `s13_far`@1500 | 案 2 `s14_latch`@1500 | 案 2 `s12_mix`@1000 |
+|---|---|---|---|---|---|
+| opp_near 静止 | 89.8 / 2.84 s / 2.6 | 82.4 / 3.13 s / 1.1 | 78.7 / 3.15 s / 1.5 | 77.5 / 2.91 s / 3.8 | 63.6 / 3.13 s / 9.3 |
+| opp_near 動く敵 | 84.6 / 3.16 s / 4.2 | 68.5 / 3.53 s / 3.5 | 67.1 / 3.50 s / 3.1 | 70.6 / 3.28 s / 6.1 | – |
+| opp_near 試合 | 38.4 / 3.63 s [0.65] | 30.5 / 3.99 s [0.61] | 28.6 / 4.07 s [0.68] | 27.2 / 3.82 s [0.63] | – |
+| opp_far 静止 | 90.0 / 2.68 s / 2.5 | 91.8 / 2.17 s / 1.6 | 90.0 / 2.18 s / 1.8 | 75.6 / 2.34 s / 4.0 | 85.0 / 2.22 s / 2.4 |
+| opp_far 動く敵 | 83.2 / 3.03 s / 4.0 | 81.2 / 2.45 s / 2.6 | 77.8 / 2.46 s / 3.5 | 67.3 / 2.69 s / 6.2 | – |
+| opp_far 試合 | 38.7 / 3.47 s [0.66] | 41.6 / 3.23 s [0.72] | 40.0 / 3.25 s [0.81] | 31.4 / 3.39 s [0.73] | – |
+
+切り替えの見積もり (`$T/combine.py s9ref s15_far_tinit_1000 -120 30`: 評価のエピソードを `start_sg` で振り分けただけ。静止は起動時の方位と同じなので正確、
+動く敵・試合は出現時の方位で分けた近似):
+
+| | s9 だけ | 切り替え | 切り替える範囲だけ (s9 → s15) |
+|---|---|---|---|
+| 静止 | 89.9% / 2.76 s | 92.0% / 2.46 s | 87.3% / 2.99 s → 92.0% / 2.34 s |
+| 動く敵 | 83.9% / 3.09 s | 83.3% / 2.74 s | 81.7% / 3.41 s → 80.6% / 2.63 s |
+| 試合 | 38.5% / 3.55 s | 40.1% / 3.43 s | 33.5% / 3.90 s → 37.2% / 3.58 s |
+
+立ち位置別 (静止、奪取% / 奪取まで): s9 は −180〜−120° 94% / 2.24〜2.27 s、−120〜−60° 91〜92% / 2.41〜2.62 s、−60〜+30° 83〜89% / 2.93〜3.51 s、+30〜+180° 89〜96% / 3.11〜2.30 s。
+s15 は −180〜−120° 89〜90% / 2.10〜2.26 s、−120〜+30° 91〜92% / 2.10〜2.79 s、+30〜+60° 85% / 3.23 s、+60〜+120° 73〜78% / 3.3〜3.6 s、+120〜+180° 82〜87% / 2.5〜2.8 s。
+
+### 分かったこと
+
+- **その時点の側で手本を切り替える (`s12_mix`) と出す側が 64% に落ちる。** 手本が `teacher_far` になった割合は 63〜65% (開始位置は約 50%) で、出す側から入った
+  エピソードでも途中で線をまたいで手本が入れ替わっている (原因は割合からの推定)。起動時に固定する (`s14_latch`、割合 46〜49%) と出す側は 75〜78% に戻るが反対側が 75% に落ちる。
+  蒸留の損失は単独教師 0.012 に対し 0.029 (`s12_mix`) / 0.044〜0.054 (`s14_latch`)。
+- **反対側専用の生徒は、初期値を教師自身にした方が良い** (`s15_far_tinit`、`--init` = 教師)。s9 を初期値にした `s13_far` は動く敵で 3.4pt 低い (500 iter と 1500 iter で差なし)。
+- 蒸留しても速さは残る (教師 `sc9_fell2` opp_far 静止 2.18 s → 生徒 2.17 s)。
+
+### 再現
+
+```bash
+# 教師 (MLP) を履歴版へ変換したものが frozen_policies/best_steal_hist/teacher_sc9_fell2_11498.pt
+uv run distill_steal.py --headless --task Isaac-StealStudent-K1-v0 --teacher <teacher_sc9_fell2_11498.pt> --init <teacher_sc9_fell2_11498.pt> \
+  --run_name s15_far_tinit --iterations 1000 --clean_weight 10.0 env.commands.steal.target_mode=opp_line
+uv run python export_steal_hist_policy.py --checkpoint <run>/model_1000.pt --run_dir ../../frozen_policies/best_steal_hist --out steal_hist_s15_far_1000.onnx   # cwd に出る
+# 案 2 (不採用): --teacher <teacher_t7_46200.pt> --teacher_far <teacher_sc9_fell2_11498.pt> --init <student_s9_1000.pt> (起動時の側で手本を固定)
+```
+
+成果物: `frozen_policies/best_steal_hist/{teacher_sc9_fell2_11498.pt, student_s15_far_1000.pt, steal_hist_s15_far_1000.onnx}`、booster `assets/k1_steal_hist_2026-12-05_s15_far_1000.onnx`。
+run は `logs/rsl_rl/k1_steal_hist/2026-12-0{4,5}_*_{s12_mix,s13_far,s14_latch,s15_far_tinit}`。
+
+### ノード (booster_k1_locomotion `1974f8a`、既定は無効)
+
+- `steal_far_model_path` (空 = 無効、launch 引数あり) / `steal_far_sector_deg` (既定 `[-120, 30]`、ノードのパラメータのみ)。入出力の形が `steal_model_path` と違えば起動時に例外。
+- `steal_update_dir` の起動 tick (目標方向と左右反転を決める所) で方位を計算して `steal_far_` を決め、`steal_step` で session を選ぶ。履歴・反転は共通。
+- 起動ごとにログ `[steal] robot bearing %+.0f deg -> far-side / default model`。
+- 確認済み: ビルド、2 つ目のモデルの読み込み、形の違うモデルの拒否。方位の符号と切り替わりの実動作は MuJoCo でユーザーが確認する担当 (2026-12-06 に「良い」との判断でコミット)。
+- 有効化: launch に `steal_far_model_path:=$(ros2 pkg prefix booster_k1_locomotion)/share/booster_k1_locomotion/assets/k1_steal_hist_2026-12-05_s15_far_1000.onnx`。

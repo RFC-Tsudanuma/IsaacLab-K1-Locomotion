@@ -24,6 +24,8 @@ parser = argparse.ArgumentParser(description="Steal teacher-student distillation
 parser.add_argument("--task", type=str, default="Isaac-StealStudent-K1-v0")
 parser.add_argument("--agent", type=str, default="rsl_rl_cfg_entry_point")
 parser.add_argument("--teacher", type=str, required=True, help="教師の checkpoint (StealHist、劣化なしで学習)")
+parser.add_argument("--teacher_far", type=str, default=None,
+                    help="起動時にロボットが出す側の反対にいた ((ロボット − ボール)・目標方向 < 0) エピソードの教師。未指定なら --teacher だけ (2026-12-05)")
 parser.add_argument("--init", type=str, default=None, help="生徒の初期値 (既定は教師と同じ)")
 parser.add_argument("--run_name", type=str, required=True)
 parser.add_argument("--num_envs", type=int, default=2048)
@@ -56,6 +58,7 @@ from isaaclab_tasks.utils.hydra import hydra_task_config  # noqa: E402
 
 import isaaclab_k1_locomotion.tasks  # noqa: F401, E402
 from isaaclab_k1_locomotion.tasks.manager_based.locomotion.agents.steal_policy import StealHistActorCritic  # noqa: E402
+from isaaclab_k1_locomotion.tasks.manager_based.locomotion.mdp.steal import PH_PRE  # noqa: E402
 
 STUDENT_GROUPS = {"policy": ["steal_policy", "steal_hist"], "critic": ["steal_critic", "steal_hist_true"]}
 TEACHER_GROUPS = {"policy": ["teacher_policy", "teacher_hist"], "critic": ["steal_critic", "steal_hist_true"]}
@@ -85,9 +88,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
     pcfg.pop("class_name", None)
     teacher = load(StealHistActorCritic(obs, TEACHER_GROUPS, env.num_actions, **copy.deepcopy(pcfg)).to(dev), args_cli.teacher, dev)
     student = load(StealHistActorCritic(obs, STUDENT_GROUPS, env.num_actions, **copy.deepcopy(pcfg)).to(dev), args_cli.init or args_cli.teacher, dev)
-    teacher.eval()
-    for p in teacher.parameters():
-        p.requires_grad_(False)
+    teachers = [teacher]
+    if args_cli.teacher_far:
+        teachers.append(load(StealHistActorCritic(obs, TEACHER_GROUPS, env.num_actions, **copy.deepcopy(pcfg)).to(dev), args_cli.teacher_far, dev))
+    for t in teachers:
+        t.eval()
+        for p in t.parameters():
+            p.requires_grad_(False)
     # 観測の正規化は教師の統計で固定 (更新しない)。学習するのは生徒の actor (encoder + MLP) だけ
     params = list(student.actor.parameters())
     opt = torch.optim.Adam(params, lr=args_cli.lr)
@@ -96,6 +103,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
     os.makedirs(log_dir, exist_ok=True)
     print(f"[distill] teacher {args_cli.teacher} -> {log_dir}")
     raw_env = env.unwrapped
+    far = torch.zeros(env.num_envs, dtype=torch.bool, device=dev)  # teacher_far を手本にするエピソード
+    was_pre = torch.ones_like(far)
     tm = raw_env.termination_manager
 
     def save(it):
@@ -106,13 +115,23 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
         t0 = time.time()
         xs, cmd_t, res_t, cl = [], [], [], []
         term = raw_env.command_manager.get_term("steal")
-        n_done = n_fell = 0
+        n_done = n_fell = n_far = 0
         with torch.no_grad():
             for _ in range(args_cli.steps_per_iter):
                 x = student.get_actor_obs(obs)
                 raw_s = student.actor(student.actor_obs_normalizer(x))
                 raw_t = teacher.actor(teacher.actor_obs_normalizer(teacher.get_actor_obs(obs)))
                 c, r = env_space(teacher, raw_t)
+                if len(teachers) > 1:
+                    # 側は起動時 (ノードが目標方向を決める tick) に決めてエピソード中は変えない。その時点の位置で切り替えると、
+                    # 蹴る瞬間に線をまたいで手本が入れ替わり、出す側からの奪取が 64% まで落ちた (s12_mix)。
+                    side = ((term.robot.data.root_pos_w[:, :2] - term.ball_xy()) * term.target_dir_w).sum(1) < 0
+                    far = torch.where(was_pre | (raw_env.episode_length_buf == 0), side, far)
+                    was_pre = term.phase == PH_PRE
+                    tf = teachers[1]
+                    cf, rf = env_space(tf, tf.actor(tf.actor_obs_normalizer(tf.get_actor_obs(obs))))
+                    c, r = torch.where(far.unsqueeze(1), cf, c), torch.where(far.unsqueeze(1), rf, r)
+                    n_far += int(far.sum())
                 xs.append(x)
                 cl.append(~term.obs_degrade)
                 cmd_t.append(c)
@@ -145,6 +164,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
             per = (c - C[sub]).pow(2).mean(1) + (r - R[sub]).pow(2).mean(1)
             e_cl, e_dg = per[CL[sub]].mean().item(), per[~CL[sub]].mean().item()
         print(f"[distill] it {it:5d}  loss {loss_mean:.5f}  clean {e_cl:.5f}  degraded {e_dg:.5f}  done {n_done:5d}  fell {n_fell:4d} ({100.0 * n_fell / max(n_done, 1):.1f}%)"
+              + (f"  far {100.0 * n_far / (args_cli.steps_per_iter * args_cli.num_envs):.0f}%" if len(teachers) > 1 else "") +
               f"  collect {t_col:.1f}s  total {time.time() - t0:.1f}s", flush=True)
         if (it + 1) % args_cli.save_interval == 0:
             save(it + 1)
