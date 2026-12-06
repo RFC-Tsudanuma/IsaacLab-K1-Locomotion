@@ -1915,6 +1915,11 @@ def _potential_progress(
     if max_progress_per_step is not None:
         progress = torch.clamp(progress, -max_progress_per_step, max_progress_per_step)
     fresh = env.episode_length_buf < 2
+    # 2026-12-06: 前のステップの最後に経路を作り直した env (WaypointPose2dCommand.replanned) は、経路が変わって
+    # 距離が飛ぶので 0 にする (ポテンシャルを新しい経路で取り直す)。
+    replanned = env.__dict__.get("_dribble_replanned")
+    if replanned is not None and replanned.shape == fresh.shape:
+        fresh = fresh | replanned
     return torch.where(fresh, torch.zeros_like(progress), progress)
 
 

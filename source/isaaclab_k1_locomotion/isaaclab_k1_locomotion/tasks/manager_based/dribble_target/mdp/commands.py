@@ -1235,6 +1235,65 @@ def random_polyline(n: int, target_length: torch.Tensor, device, min_seg: float 
     return pts, k
 
 
+def planner_legs(n: int, device, max_legs: int, leg_length: tuple[float, float], obstacle_radius: float,
+                 vertex_probs: tuple[float, float, float], junction_turn_deg: float) -> torch.Tensor:
+    """経路計画に近い折れ線 (2026-12-06) の材料: 区間 (leg) を max_legs 本つないだ点列 (n, max_legs × 3, 2) を返す。
+
+    実機の経路計画は「ボール → ゴール」の直線か、障害物 (半径 obstacle_radius の円) を避ける 1〜2 個の頂点の折れ線を出す。
+    1 本の leg = 長さ U(leg_length) の直線で、頂点の数は vertex_probs (0 / 1 / 2 個) で選ぶ。
+    障害物の中心は leg の U(0.3, 0.7) の位置、頂点はそこから横 (左右ランダム) に obstacle_radius。2 個のときは
+    前後に ±0.5 m ずらした 2 点。leg のつなぎ目 (= その時点のゴール) で向きを U(±junction_turn_deg) 変える。
+    1 本の leg は 3 点 (頂点の数が少ないときは終点を繰り返す) なので、点の数は leg の数 × 3。
+    """
+    k = max_legs
+    D = torch.empty(n, k, device=device).uniform_(*leg_length)
+    pr = torch.tensor(vertex_probs, device=device, dtype=torch.float)
+    nv = torch.multinomial(pr / pr.sum(), n * k, replacement=True).view(n, k)
+    f = torch.empty(n, k, device=device).uniform_(0.3, 0.7)
+    side = torch.where(torch.rand(n, k, device=device) < 0.5, -1.0, 1.0) * obstacle_radius
+    c = f * D
+    zero = torch.zeros_like(D)
+    end = torch.stack([D, zero], -1)
+    p1 = torch.where((nv == 0).unsqueeze(-1), end, torch.stack([torch.where(nv == 2, c - 0.5, c), side], -1))
+    p2 = torch.where((nv == 2).unsqueeze(-1), torch.stack([c + 0.5, side], -1), end)
+    local = torch.stack([p1, p2, end], 2)  # (n, k, 3, 2)
+    turn = torch.deg2rad(torch.empty(n, k, device=device).uniform_(-junction_turn_deg, junction_turn_deg))
+    turn[:, 0] = 0.0
+    head = torch.cumsum(turn, 1)
+    ch, sh = torch.cos(head).unsqueeze(-1), torch.sin(head).unsqueeze(-1)
+    world = torch.stack([ch * local[..., 0] - sh * local[..., 1], sh * local[..., 0] + ch * local[..., 1]], -1)
+    leg_end = world[:, :, 2]  # (n, k, 2)
+    origin = torch.cat([torch.zeros_like(leg_end[:, :1]), torch.cumsum(leg_end, 1)[:, :-1]], 1)
+    return (world + origin.unsqueeze(2)).reshape(n, k * 3, 2)
+
+
+def truncate_legs(points: torch.Tensor, target_length: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """planner_legs の点列を、長さが target_length (n,) に一番近い leg の終わりで切る。
+    戻り値は (点 (n, P, 2)、余りは最後の点で埋める, 点の数 (n,))。"""
+    n, p = points.shape[:2]
+    full = torch.cat([torch.zeros_like(points[:, :1]), points], 1)
+    cum = torch.cumsum(torch.norm(full[:, 1:] - full[:, :-1], dim=2), 1)  # (n, P) 各点までの長さ
+    leg_cum = cum[:, 2::3]  # 各 leg の終わりまでの長さ
+    legs = (leg_cum - target_length.unsqueeze(1)).abs().argmin(1) + 1
+    cnt = legs * 3
+    last = points[torch.arange(n, device=points.device), cnt - 1]
+    keep = torch.arange(p, device=points.device).unsqueeze(0) < cnt.unsqueeze(1)
+    return torch.where(keep.unsqueeze(2), points, last.unsqueeze(1)), cnt
+
+
+def vertex_indices_mask(points: torch.Tensor, count: torch.Tensor, spacing: float, max_points: int) -> torch.Tensor:
+    """始点を含まない折れ線 (n, P, 2) の各点 (頂点と終点) が、densify_polyline の点列で何番目かの印 (n, max_points)。"""
+    n = len(points)
+    full = torch.cat([torch.zeros_like(points[:, :1]), points], 1)
+    cum = torch.cumsum(torch.norm(full[:, 1:] - full[:, :-1], dim=2), 1)
+    idx = torch.round(cum / spacing).long().clamp(max=max_points - 1)
+    valid = torch.arange(points.shape[1], device=points.device).unsqueeze(0) < count.unsqueeze(1)
+    mask = torch.zeros(n, max_points, dtype=torch.bool, device=points.device)
+    rows = torch.arange(n, device=points.device).unsqueeze(1).expand_as(idx)
+    mask[rows[valid], idx[valid]] = True
+    return mask
+
+
 def path_length(points: torch.Tensor, count: torch.Tensor) -> torch.Tensor:
     """始点 (0, 0) からの折れ線 (n, K, 2) の長さ (n,)。count 個目以降は無視する。"""
     full = torch.cat([torch.zeros_like(points[:, :1]), points], 1)
@@ -1308,7 +1367,8 @@ def limit_accel_torch(v_cap: torch.Tensor, ds: float, a_acc: float, a_dec: float
 
 
 def path_speed_profile(
-    points: torch.Tensor, n_pts: torch.Tensor, spacing: float, params: dict, hold: torch.Tensor | None = None
+    points: torch.Tensor, n_pts: torch.Tensor, spacing: float, params: dict, hold: torch.Tensor | None = None,
+    v_start: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """等間隔の点列 (n, M, 2) の参照速度 (n, M) と、終点までの時間 (n,) を返す。
 
@@ -1316,6 +1376,8 @@ def path_speed_profile(
     始点と終点で 0、加速度 a_acc・減速度 a_dec の台形。曲率は点ごとの向きの変化 ÷ spacing (折れ線の角では大きくなる)。
     params の v_max / a_lat_max / a_acc / a_dec は数か、env ごとの値 (n,) のテンソル (速さのカリキュラム、2026-11-28)。
     hold (n, M) を渡すと、停止点 (hold > 0) で速度 0 にし、時間に停止の長さを足す (trajectory_generator と同じ)。
+    v_start (n,) を渡すと、始点の速度を 0 ではなく min(曲率の上限, v_start) にする (経路の作り直し、2026-12-06:
+    作り直した経路の始点は「前の参照速度」で走っている途中なので、推論ノードと同じく v² = 前の v_ref² から始める)。
     """
     n, m = points.shape[:2]
 
@@ -1334,7 +1396,11 @@ def path_speed_profile(
     v_max = col(params["v_max"])
     v = torch.sqrt(col(params["a_lat_max"]) / look.clamp(min=1e-6))
     v = torch.minimum(v, v_max) if torch.is_tensor(v_max) else v.clamp(max=v_max)
-    zero = (idx == 0) | (idx >= (n_pts - 1).unsqueeze(1))
+    zero = (idx >= (n_pts - 1).unsqueeze(1))
+    if v_start is None:
+        zero = zero | (idx == 0)
+    else:
+        v = torch.where(idx == 0, torch.minimum(v, v_start.view(-1, 1).to(v.dtype)), v)
     if hold is not None:
         zero = zero | (hold > 0.0)
     v = torch.where(zero, torch.zeros_like(v), v)
@@ -1426,6 +1492,15 @@ class WaypointPose2dCommand(CommandTerm):
             self.recovering = torch.zeros(n, dtype=torch.bool, device=dev)
             self.recover_timer = torch.zeros(n, device=dev)
             self.ball_vel_dir = torch.zeros(n, 2, device=dev)
+            # 経路の作り直し (cfg.replan_dist_m、2026-12-06)。vertex_mask = 折れ線の頂点と終点の点列の番号の印、
+            # env_planner = 経路計画に近い折れ線のエピソード、replanned = このステップの更新で作り直した
+            # (次のステップの報酬で、経路に沿ったポテンシャル形式の報酬を 0 にする。env._dribble_replanned で渡す)
+            self.vertex_mask = torch.zeros(n, m, dtype=torch.bool, device=dev)
+            self.env_planner = torch.zeros(n, dtype=torch.bool, device=dev)
+            self.replan_timer = torch.full((n,), 1e9, device=dev)
+            self.replan_count = torch.zeros(n, device=dev)
+            self.replanned = torch.zeros(n, dtype=torch.bool, device=dev)
+            env.__dict__["_dribble_replanned"] = self.replanned
             self.pool = None
             self.pools = None  # レベルごとのプール (cfg.generator_levels)
             if cfg.generated_path_prob > 0.0:
@@ -1433,14 +1508,20 @@ class WaypointPose2dCommand(CommandTerm):
 
                 cache = os.path.expanduser(cfg.generator_pool_cache_dir) if cfg.generator_pool_cache_dir else None
                 # プールは CPU に置き、リセットで選んだ分だけ GPU に送る (12GB の GPU では GPU に置くと学習の更新で足りなくなった)
+                def _gcfg(over: dict):
+                    g = TrajectoryGeneratorCfg(**{**cfg.generator_params, **over, "waypoint_spacing": cfg.dense_spacing})
+                    if cfg.generator_no_stops:
+                        g.segment_probs = (*tuple(g.segment_probs)[:3], 0.0)
+                    return g
+
                 if cfg.generator_levels:
                     self.pools = []
                     for i, lv in enumerate(cfg.generator_levels):
-                        gcfg = TrajectoryGeneratorCfg(**{**cfg.generator_params, **lv, "waypoint_spacing": cfg.dense_spacing})
+                        gcfg = _gcfg(lv)
                         pool = generate_pool(gcfg, cfg.generator_pool_size_per_level, m, seed=cfg.generator_pool_seed + i, cache_dir=cache)
                         self.pools.append({k: torch.as_tensor(v) for k, v in pool.items()})
                 else:
-                    gcfg = TrajectoryGeneratorCfg(**{**cfg.generator_params, "waypoint_spacing": cfg.dense_spacing})
+                    gcfg = _gcfg({})
                     pool = generate_pool(gcfg, cfg.generator_pool_size, m, seed=cfg.generator_pool_seed, cache_dir=cache)
                     self.pool = {k: torch.as_tensor(v) for k, v in pool.items()}
             # 地面の端 (x, y の絶対値の上限 [m])。terrain_generator の地面は原点を中心に置かれる
@@ -1454,6 +1535,8 @@ class WaypointPose2dCommand(CommandTerm):
             self.metrics["path_progress"] = torch.zeros(n, device=dev)
             self.metrics["path_dist"] = torch.zeros(n, device=dev)
             self.metrics["recovering"] = torch.zeros(n, device=dev)
+            self.metrics["replan_count"] = torch.zeros(n, device=dev)
+            self.metrics["planner_path"] = torch.zeros(n, device=dev)
 
     def _speed_params(self) -> dict:
         from .trajectory_generator import TrajectoryGeneratorCfg
@@ -1613,6 +1696,9 @@ class WaypointPose2dCommand(CommandTerm):
         v, _ = path_speed_profile(pts, n_pts, sp, self.speed_params)
         hold = torch.zeros(k, m, device=dev)
         gen = torch.zeros(k, dtype=torch.bool, device=dev)
+        planner = torch.zeros(k, dtype=torch.bool, device=dev)
+        # 頂点の印: レベルの形の折れ線は全部の点 (頂点と終点)。生成した軌道は終点だけ (下で上書き)
+        vmask = vertex_indices_mask(rel, cnt, sp, m)
         pools = self.pools or ([self.pool] if self.pool is not None else None)
         if pools is not None:
             gen = torch.rand(k, device=dev) < cfg.generated_path_prob
@@ -1627,6 +1713,12 @@ class WaypointPose2dCommand(CommandTerm):
                     for key, val in pools[l].items():
                         picked[key][sel] = val[j]
                 picked = {key: val.to(dev) for key, val in picked.items()}
+                if cfg.planner_polyline_prob > 0.0:
+                    # 経路計画に近い折れ線 (2026-12-06)。プールの軌道と同じ時間になるように切る
+                    pl = torch.rand(len(g), device=dev) < cfg.planner_polyline_prob
+                    planner[g[pl]] = True
+                    if pl.any():
+                        self._planner_paths(picked, pl)
                 gp = picked["points"]
                 # 左右をランダムに反転し、omni_prob の割合で進行方向を全方位にする (レベルの形と同じ)
                 sign = torch.where(torch.rand(len(g), 1, device=dev) < 0.5, -1.0, 1.0)
@@ -1643,6 +1735,11 @@ class WaypointPose2dCommand(CommandTerm):
                 v[g] = picked["speeds"]
                 hold[g] = picked["hold_s"]
                 n_pts[g] = picked["count"]
+                vm_g = torch.zeros(len(g), m, dtype=torch.bool, device=dev)
+                vm_g[torch.arange(len(g), device=dev), (picked["count"] - 1).clamp(0, m - 1)] = True
+                if "vertex_mask" in picked:
+                    vm_g = vm_g | picked["vertex_mask"]
+                vmask[g] = vm_g
                 # 制限時間 = 参照速度どおりの時間 × scale + margin (上限 generated_time_limit_max_s)
                 ids_g = env_ids[g]
                 self.time_limit_s[ids_g] = (picked["time_s"] * cfg.generated_time_limit_scale + cfg.time_limit_margin_s).clamp(
@@ -1677,7 +1774,48 @@ class WaypointPose2dCommand(CommandTerm):
         self.recover_timer[env_ids] = 0.0
         has = hold > 0.0
         self.stop_idx[env_ids] = torch.where(has.any(1), has.float().argmax(1), torch.full_like(n_pts, m))
+        vmask = vmask & (torch.arange(m, device=dev).unsqueeze(0) < n_pts.unsqueeze(1))
+        vmask[torch.arange(k, device=dev), n_pts - 1] = True  # 終点も頂点 (作り直しのつなぐ先の最後)
+        self.vertex_mask[env_ids] = vmask
+        self.env_planner[env_ids] = planner
+        self.replan_timer[env_ids] = 1e9
+        self.replan_count[env_ids] = 0.0
+        self.replanned[env_ids] = False
         self._dense_targets(env_ids)
+
+    def _planner_paths(self, picked: dict, pl: torch.Tensor):
+        """picked (プールから選んだ軌道) の pl の行を、経路計画に近い折れ線 (planner_legs) に置き換える (2026-12-06)。
+
+        長さは、参照速度どおりに走った時間がプールの軌道の時間 (time_s) と同じくらいになるように決める:
+        まずプールの軌道と同じ長さで切って時間 t1 を出し、長さ × time_s / t1 で切り直す (leg の乱数は同じ)。
+        picked の points / speeds / hold_s / count / time_s を書き換え、vertex_mask (頂点と終点の印) を足す。
+        """
+        cfg, dev = self.cfg, self.device
+        m, sp = cfg.dense_max_points, cfg.dense_spacing
+        rows = torch.nonzero(pl).flatten()
+        r = len(rows)
+        legs = planner_legs(r, dev, cfg.planner_max_legs, cfg.planner_leg_length, cfg.planner_obstacle_radius,
+                            cfg.planner_vertex_probs, cfg.planner_junction_turn_deg)
+        gp, cnt = picked["points"][rows], picked["count"][rows]
+        length = (torch.norm(gp[:, 1:] - gp[:, :-1], dim=2) * (torch.arange(m - 1, device=dev).unsqueeze(0) < (cnt - 1).unsqueeze(1))).sum(1)
+        target_t = picked["time_s"][rows]
+
+        def build(target_len):
+            pts, pc = truncate_legs(legs, target_len)
+            dense, n_pts = densify_polyline(torch.cat([torch.zeros_like(pts[:, :1]), pts], 1), pc + 1, sp, m)
+            v, t = path_speed_profile(dense, n_pts, sp, self.speed_params)
+            return pts, pc, dense, n_pts, v, t
+
+        *_, t1 = build(length)
+        pts, pc, dense, n_pts, v, t = build((length * target_t / t1.clamp(min=1e-3)).clamp(min=1.0))
+        picked["points"][rows] = dense
+        picked["speeds"][rows] = v
+        picked["hold_s"][rows] = 0.0
+        picked["count"][rows] = n_pts.to(picked["count"].dtype)
+        picked["time_s"][rows] = t.to(picked["time_s"].dtype)
+        vm = torch.zeros(len(pl), m, dtype=torch.bool, device=dev)
+        vm[rows] = vertex_indices_mask(pts, pc, sp, m)
+        picked["vertex_mask"] = vm
 
     def _fit_orientation(self, gp, count, start, sign, psi):
         """生成した軌道 gp (g, m, 2) の向きを、全部の点 (count まで) が地面の内側 (terrain_half) に入るように選ぶ。
@@ -1772,11 +1910,76 @@ class WaypointPose2dCommand(CommandTerm):
             nxt = torch.where(later.any(1), later.float().argmax(1), torch.full_like(self.stop_idx, m))
             self.stop_idx = torch.where(release, nxt, self.stop_idx)
             self.stop_timer = torch.where(release, torch.zeros_like(self.stop_timer), self.stop_timer)
+        # 経路の作り直し (2026-12-06)
+        self.replanned[:] = False
+        if cfg.replan_dist_m is not None:
+            self.replan_timer += self._env.step_dt
+            trig = (self.path_dist >= cfg.replan_dist_m) & (self.replan_timer >= cfg.replan_lockout_s)
+            ids = torch.nonzero(trig).flatten()
+            if len(ids) > 0:
+                self._replan_from_ball(ids)
+        self.metrics["replan_count"] = self.replan_count.clone()
+        self.metrics["planner_path"] = self.env_planner.float()
         self._dense_targets(ar)
         self.metrics["v_ref"] = self.v_ref.clone()
         self.metrics["path_progress"] = self.progress.float() / (self.path_n - 1).clamp(min=1).float()
         self.metrics["path_dist"] = self.path_dist.clone()
         self.metrics["recovering"] = self.recovering.float()
+
+    def _replan_from_ball(self, ids: torch.Tensor):
+        """経路を今のボールの位置から作り直す (2026-12-06、cfg.replan_dist_m)。
+
+        つなぐ先の点 (anchor): 折れ線の経路 (env_planner) は一番近い点より先の最初の頂点 (無ければ終点)、
+        曲線の経路は一番近い点から replan_curve_anchor_m 先の点。新しい点列 = ボール → anchor の直線
+        (dense_spacing 以下の等間隔) + 元の点列の anchor から終点まで。頂点の印と停止もずらす。
+        参照速度は始点を v_ref (前の目標の点の参照速度) にして作り直す。progress は 0、制限時間はそのまま。
+        """
+        cfg, dev = self.cfg, self.device
+        m, sp, k = cfg.dense_max_points, cfg.dense_spacing, len(ids)
+        rk = torch.arange(k, device=dev)
+        P, N, p = self.path_w[ids], self.path_n[ids], self.progress[ids]
+        last = N - 1
+        ball = self._tracked_xy()[ids]
+        idx = torch.arange(m, device=dev).unsqueeze(0)
+        vm = self.vertex_mask[ids]
+        cand = vm & (idx > p.unsqueeze(1)) & (idx <= last.unsqueeze(1))
+        anchor_poly = torch.where(cand.any(1), cand.float().argmax(1), last)
+        anchor_curve = torch.minimum(p + int(round(cfg.replan_curve_anchor_m / sp)), last)
+        anchor = torch.where(self.env_planner[ids], anchor_poly, anchor_curve)
+        A = P[rk, anchor]
+        nl = torch.ceil(torch.norm(A - ball, dim=1) / sp).long().clamp(min=1)  # 直線の部分の点の数 (anchor を含まない)
+        new_n = (nl + N - anchor).clamp(max=m)
+        is_leg = idx < nl.unsqueeze(1)
+        frac = (idx.float() / nl.unsqueeze(1).float()).clamp(max=1.0)
+        leg = ball.unsqueeze(1) + (A - ball).unsqueeze(1) * frac.unsqueeze(2)
+        src = (anchor.unsqueeze(1) + idx - nl.unsqueeze(1)).clamp(0, m - 1)
+        new = torch.where(is_leg.unsqueeze(2), leg, torch.gather(P, 1, src.unsqueeze(2).expand(-1, -1, 2)))
+        tail = idx >= (new_n - 1).unsqueeze(1)
+        new = torch.where(tail.unsqueeze(2), P[rk, last].unsqueeze(1), new)  # 終点 (ゴール) は動かさない
+        vm_new = ~is_leg & torch.gather(vm, 1, src) & ~tail
+        vm_new[rk, new_n - 1] = True
+        hold = torch.where(is_leg | tail, torch.zeros_like(P[..., 0]), torch.gather(self.path_hold[ids], 1, src))
+        params = self.speed_params
+        if cfg.speed_stages:
+            st = self.env_speed_stage[ids].clamp(max=len(cfg.speed_stages) - 1)
+            params = {"lookahead_m": self.speed_params["lookahead_m"]}
+            for key in ("v_max", "a_lat_max", "a_acc", "a_dec"):
+                params[key] = torch.tensor([float(x[key]) for x in cfg.speed_stages], device=dev)[st]
+        v, _ = path_speed_profile(new, new_n, sp, params, hold=hold, v_start=self.v_ref[ids])
+        self.path_w[ids] = new
+        self.path_v[ids] = v
+        self.path_hold[ids] = hold
+        self.path_n[ids] = new_n
+        self.vertex_mask[ids] = vm_new
+        self.progress[ids] = 0
+        self.path_dist[ids] = 0.0
+        has = hold > 0.0
+        self.stop_idx[ids] = torch.where(has.any(1), has.float().argmax(1), torch.full_like(new_n, m))
+        self.stop_timer[ids] = 0.0
+        self.replan_timer[ids] = 0.0
+        self.replan_count[ids] += 1.0
+        self.replanned[ids] = True
+        self.last_replan_step[ids] = int(self._env.common_step_counter)
 
     def _update_command(self):
         if self.cfg.dense_path:
@@ -1988,6 +2191,38 @@ class WaypointPose2dCommandCfg(CommandTermCfg):
 
     recover_speed: float = 0.3
     """戻り中の参照速度 [m/s] (観測の ref_speed と ball_velocity_tracking の両方)。"""
+
+    # ---- 2026-12-06: 経路の作り直し (実機の戦略と同じく、ずれたらボールから経路を作り直す) ----
+
+    replan_dist_m: float | None = None
+    """ボールと経路の距離がこの値 [m] 以上で経路を作り直す (recover_enter_m は None にして使う)。None で作り直さない。
+    新しい経路: 折れ線の経路 (env_planner) はボール → 残りの頂点 (次の頂点から終点まで)、曲線の経路はボール →
+    元の経路の replan_curve_anchor_m 先の点 → 元の経路の残り。参照速度は v² = 前の v_ref² から始める。
+    制限時間は延ばさない。作り直したステップの次の報酬では、経路に沿ったポテンシャル形式の報酬を 0 にする。"""
+
+    replan_lockout_s: float = 0.5
+    """作り直したあと、この時間 [s] は作り直さない。"""
+
+    replan_curve_anchor_m: float = 1.0
+    """曲線の経路の作り直しで、ボールからつなぐ元の経路の点 (一番近い点からこの距離 [m] 先)。"""
+
+    planner_polyline_prob: float = 0.0
+    """生成した軌道 (プール) のエピソードのうち、経路計画に近い折れ線 (planner_legs) に置き換える割合。
+    長さはプールの軌道と同じ時間 (参照速度どおりに走った時間) になるように切る。"""
+
+    planner_leg_length: tuple[float, float] = (2.0, 6.0)
+
+    planner_obstacle_radius: float = 0.8
+
+    planner_vertex_probs: tuple[float, float, float] = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+    """1 本の leg の頂点の数 0 / 1 / 2 個の割合。"""
+
+    planner_junction_turn_deg: float = 90.0
+
+    planner_max_legs: int = 24
+
+    generator_no_stops: bool = False
+    """True: trajectory_generator の軌道に停止を入れない (segment_probs の停止を 0、2026-12-06)。"""
 
     generator_params: dict = {}
     """TrajectoryGeneratorCfg の上書き (waypoint_spacing は dense_spacing を使う)。参照速度の式 (v_max, a_lat_max,

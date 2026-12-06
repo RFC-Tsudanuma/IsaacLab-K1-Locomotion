@@ -64,7 +64,7 @@ def _coerce(current: Any, new_value: Any) -> Any:
     Handles int<->float promotion (YAML/JSON often emit ints where floats are
     expected) and list-of-numbers preserving element type.
     """
-    if current is None:
+    if current is None or new_value is None:
         return new_value
     if isinstance(current, bool):
         return bool(new_value)
