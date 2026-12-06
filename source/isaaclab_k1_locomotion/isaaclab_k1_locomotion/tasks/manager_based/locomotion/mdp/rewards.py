@@ -104,6 +104,8 @@ def feet_phase(
     gate_high_scale: float = 1.0,
     lateral_low: float = 0.5,
     lateral_gain: float = 0.0,
+    forward_low: float = 1.5,
+    forward_gain: float = 0.0,
     lateral_stance_ratio: float | None = None,
     lateral_gate_low: float = 0.7,
     lateral_gate_high: float = 1.0,
@@ -147,7 +149,10 @@ def feet_phase(
     contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
 
     # Phase angle in [0, 2*pi) for the LEFT foot (コマンド依存周波数の積分位相; obs と共有)
-    phase_left = get_gait_phase(env, command_name, low_speed, high_speed, low_freq, high_freq, lateral_low, lateral_gain)  # [N]
+    phase_left = get_gait_phase(
+        env, command_name, low_speed, high_speed, low_freq, high_freq,
+        lateral_low, lateral_gain, forward_low, forward_gain,
+    )  # [N]
     # RIGHT foot is half-cycle offset (anti-phase alternating gait)
     phase_right = (phase_left + math.pi) % (2.0 * math.pi)             # [N]
 

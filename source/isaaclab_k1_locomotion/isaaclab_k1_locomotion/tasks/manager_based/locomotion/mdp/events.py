@@ -90,12 +90,18 @@ def compute_cmd_phase_freq(
     high_freq: float = 2.0,
     lateral_low: float = 0.5,
     lateral_gain: float = 0.0,
+    forward_low: float = 1.5,
+    forward_gain: float = 0.0,
 ) -> torch.Tensor:
     """速度コマンドに応じた per-env 歩行周波数 [Hz] を返す。
 
-    ``lateral_gain`` > 0 のとき、横速度指令 |vy| が ``lateral_low`` を超えた分に比例して
-    周波数を加算する (横移動は 1 周期の移動量が足の開き幅で頭打ちになるため、歩数で稼ぐ)。
-    既定 0.0 で無効。デプロイ側の cmd_phase_freq() も同じ式にすること。
+    ``lateral_gain`` > 0 のとき、横速度指令 |vy| が ``lateral_low`` を超えた分に比例した
+    加算を作る (横移動は 1 周期の移動量が足の開き幅で頭打ちになるため、歩数で稼ぐ)。
+    ``forward_gain`` > 0 のとき、前後指令 |vx| が ``forward_low`` を超えた分でも同様の
+    加算を作る (2026-12-06: 斜め指令が横加算をもらって純前進より速くなる搾取の対策 +
+    前進の高速化)。2 つの加算は**足さずに max 合成**する — 単純加算だと斜め指令が
+    両方をもらって再び最速になるため。既定 0.0 で無効。
+    デプロイ側の cmd_phase_freq() も同じ式にすること。
 
     線速度コマンドのノルム ``s = ||cmd_xy||`` に対して:
       - ``s <= low_speed`` では ``low_freq`` で固定
@@ -107,8 +113,10 @@ def compute_cmd_phase_freq(
     speed = torch.norm(cmd[:, :2], dim=1)
     slope = (high_freq - low_freq) / (high_speed - low_speed)
     freq = low_freq + torch.clamp(speed - low_speed, min=0.0) * slope
-    if lateral_gain != 0.0:
-        freq = freq + torch.clamp(cmd[:, 1].abs() - lateral_low, min=0.0) * lateral_gain
+    if lateral_gain != 0.0 or forward_gain != 0.0:
+        lat = torch.clamp(cmd[:, 1].abs() - lateral_low, min=0.0) * lateral_gain
+        fwd = torch.clamp(cmd[:, 0].abs() - forward_low, min=0.0) * forward_gain
+        freq = freq + torch.maximum(lat, fwd)
     offset = getattr(env, _PHASE_FREQ_OFFSET_ATTR, None)
     if offset is not None:
         freq = freq + offset
@@ -124,6 +132,8 @@ def get_gait_phase(
     high_freq: float = 2.0,
     lateral_low: float = 0.5,
     lateral_gain: float = 0.0,
+    forward_low: float = 1.5,
+    forward_gain: float = 0.0,
 ) -> torch.Tensor:
     """左足の歩行位相 [rad, 0..2π) を返す (右足は +π)。
 
@@ -146,7 +156,8 @@ def get_gait_phase(
     step = int(env.common_step_counter)
     if getattr(env, _GAIT_PHASE_STEP_ATTR) != step:
         freq = compute_cmd_phase_freq(
-            env, command_name, low_speed, high_speed, low_freq, high_freq, lateral_low, lateral_gain
+            env, command_name, low_speed, high_speed, low_freq, high_freq,
+            lateral_low, lateral_gain, forward_low, forward_gain
         )
         phase.add_(2.0 * math.pi * freq * env.step_dt).remainder_(2.0 * math.pi)
         setattr(env, _GAIT_PHASE_STEP_ATTR, step)

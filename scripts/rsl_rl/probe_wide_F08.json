@@ -1,0 +1,5 @@
+{"env": {
+  "observations.policy.gait_phase.params.forward_gain": 0.8,
+  "observations.critic.gait_phase.params.forward_gain": 0.8,
+  "rewards.feet_phase.params.forward_gain": 0.8
+}}

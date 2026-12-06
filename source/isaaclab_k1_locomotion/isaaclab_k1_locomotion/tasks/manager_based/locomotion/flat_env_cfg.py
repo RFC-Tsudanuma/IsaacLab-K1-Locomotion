@@ -120,6 +120,32 @@ PLANE_HEAVY_TERRAIN_CFG = TerrainGeneratorCfg(
 )
 
 
+# 人工芝前提版 (2026-12-06): デプロイ先は平坦な人工芝で凹凸はほぼ無い。凹凸 30% ×
+# 1〜4 cm は「自分で作った問題 (つまずき) を強い足上げ罰で解決する」過剰対応だった
+# (平面のみなら対策前からほぼ転ばない実測、WALK_HANDOFF.md L 節)。足レベルの汎用外乱
+# として 10% × 0.5〜2 cm (芝の継ぎ目・ラインテープ相当) だけ残す (ユーザー判断)。
+PLANE_TURF_TERRAIN_CFG = TerrainGeneratorCfg(
+    size=(8.0, 8.0),
+    border_width=5.0,
+    num_rows=5,
+    num_cols=5,
+    horizontal_scale=0.1,
+    vertical_scale=0.005,
+    slope_threshold=0.75,
+    use_cache=True,
+    curriculum=False,
+    sub_terrains={
+        "random_rough": terrain_gen.HfRandomUniformTerrainCfg(
+            proportion=0.1,
+            noise_range=(0.005, 0.02),
+            noise_step=0.005,
+            border_width=0.25,
+        ),
+        "plane": terrain_gen.MeshPlaneTerrainCfg(proportion=0.9),
+    },
+)
+
+
 # センサアーティファクト (バイアス/EMA/ホールド) のランダム化スイッチ。
 # 実機 dual_first の後退転倒対策として導入したが、これを入れた頑健化 finetune
 # (2500it) では転倒が改善しなかった (2026-08-04)。原因は別 (深い履歴の内容が
@@ -1089,6 +1115,9 @@ class K1FlatStancePlaneWideCfg(K1FlatStancePlanePolishCfg):
     def __post_init__(self):
         super().__post_init__()
 
+        # --- 地形: 人工芝前提 (2026-12-06)。平面 0.9 / 凹凸 10% × 0.5〜2 cm ---
+        self.scene.terrain.terrain_generator = PLANE_TURF_TERRAIN_CFG
+
         # --- 上体揺れ: model_52700 の finetune 値 (-0.65 / -40) から、範囲拡張で増えた揺れを
         # 戻すために一段強める (2026-11-16 S2b: +300it で傾きは基準並み、前進 2.0 の
         # roll/pitch 角速度 0.48 → 0.42 rad/s、速度は維持) ---
@@ -1109,7 +1138,16 @@ class K1FlatStancePlaneWideCfg(K1FlatStancePlanePolishCfg):
         # 頭打ちになるので、|vy| > lateral_low の超過分 × lateral_gain [Hz/(m/s)] を加算する。
         # 採用値 0.75: 純横 1.9 m/s で ~3.1 Hz (実機上限 ~3 Hz、2026-11-15 ユーザー情報)。
         # 2.0 (4.8 Hz) は速いが非現実的、0.5 (2.7 Hz) は横 1.9 → 1.44 m/s 止まり。
-        lateral_phase_freq = {"lateral_low": 0.5, "lateral_gain": 0.75}
+        # 前進側の加算 (2026-12-06): 横加算が指令の |vy| だけを見て歩行全体のクロックを
+        # 上げるため、斜め指令 (2.0, 1.0) の合成速度 1.89 > 純前進 1.80 となり、経路追従の
+        # 上位方策がカニ歩きを選ぶ搾取が起きた (grid_R9.out で確認)。前進にも同形の加算を
+        # 与え、合成は compute_cmd_phase_freq 内で max(前進, 横) (加算を積むと斜めが再び
+        # 最速になるため)。forward_gain はプローブで決める (既定 0.0 = 従来挙動)。
+        # NOTE: 有効化したポリシーのデプロイは C++ cmd_phase_freq() も max 合成式に変えること。
+        lateral_phase_freq = {
+            "lateral_low": 0.5, "lateral_gain": 0.75,
+            "forward_low": 1.5, "forward_gain": 0.0,
+        }
         self.observations.policy.gait_phase.params.update(lateral_phase_freq)
         self.observations.critic.gait_phase.params.update(lateral_phase_freq)
         self.rewards.feet_phase.params.update(lateral_phase_freq)
@@ -1136,22 +1174,27 @@ class K1FlatStancePlaneWideCfg(K1FlatStancePlanePolishCfg):
              "forward_gate_low": None, "forward_gate_high": 2.4}
         )
 
-        # --- 振り出し足の高さ (2026-11-20、つまずき対策): 既定 = 採用した R9 (model_64440) の設定 ---
+        # --- 振り出し足の高さ: R9 の -150/0.15 は凹凸 30% のつまずき対策で、平坦な人工芝
+        # 前提では過剰 (足上げ 6.9 cm・パワー +12%・横/斜めの立ち上がり +0.3〜0.4 s の
+        # コスト、2026-12-06 ユーザー判断)。すり足 (芝のパイルに引っかかる) だけ防ぐ
+        # 弱い床に緩める。従来の自然な足上げは 5.4 cm ---
         self.rewards.feet_swing_clearance = RewTerm(
             func=feet_swing_clearance,
-            weight=-150.0,
+            weight=-20.0,
             params={
                 "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot_link"),
                 "asset_cfg": SceneEntityCfg("robot", body_names=".*_foot_link"),
-                "target_height": 0.15,
+                "target_height": 0.07,
             },
         )
 
-        # --- 摩擦 DR (2026-11-19): 既定 = 採用した R9 (model_64440) の設定。U(0.3, 3.0) を床 (env) ごとに
-        # 1 つ引く。log_uniform=True で低摩擦を厚くできるが速い指令を諦めたので不採用 (WALK_HANDOFF.md L 節) ---
+        # --- 摩擦 DR: U(min, max) を床 (env) ごとに 1 つ引く。
+        # log_uniform=True で低摩擦を厚くできるが速い指令を諦めたので不採用 (WALK_HANDOFF.md L 節)。
+        # 上限 3.0 (R9, model_64440) は広すぎて方策が劣化した感触 (2026-12-06 ユーザー判断)
+        # → 2.0 に縮小。これ以降の学習は R9 と分布が異なる点に注意 ---
         self.events.physics_material.func = randomize_floor_friction
         self.events.physics_material.params.update(
-            {"static_friction_range": (0.3, 3.0), "dynamic_friction_range": (0.3, 3.0),
+            {"static_friction_range": (0.3, 2.0), "dynamic_friction_range": (0.3, 2.0),
              "per_env": True, "log_uniform": False}
         )
 
