@@ -40,7 +40,7 @@ parser.add_argument("--expert_sym", action="store_true", help="診断: 歩行 ex
 parser.add_argument("--dump_rows", type=str, default=None, help="エピソードごとの集計行を JSON で書き出す (立ち位置などの解析用)")
 parser.add_argument("--mirror", choices=["step", "latch", "full", "full_opp"], default=None,
                     help="方策を左右対称にして評価する (目標方向が左のときは観測と出力を左右反転)。step = 毎 tick 判定、latch = 作動直後の判定を保つ、full = latch + 歩行 expert も反転 (制御全体を鏡像にする)")
-parser.add_argument("--dump_traj", type=str, default=None, help="先頭 256 env の毎 step の軌跡 (T, 256, 21) を torch.save する (解析用)")
+parser.add_argument("--dump_traj", type=str, default=None, help="先頭 256 env の毎 step の軌跡 (T, 256, 24) を torch.save する (解析用)")
 parser.add_argument("--diag_back", action="store_true", help="診断: 敵が背後 (|方位|>135°) の開始 1 s の方策出力 (コマンド・残差) を集計")
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
@@ -242,10 +242,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
                     cmd = act[early, 12:15]
                     res = act[early, 15:27]
                     diag.append(torch.cat([cmd.abs().mean(0), cmd.mean(0), res.abs().amax(1).mean().view(1)]).cpu())
-            if args_cli.dump_traj:  # [ロボット xy, yaw, ボール xy, 目標方向 xy, 敵 xy, 触れた, w, コマンド 3, 経過 step, 両足 xyz 6]
+            if args_cli.dump_traj:  # [ロボット xy, yaw, ボール xy, 目標方向 xy, 敵 xy, 触れた, w, コマンド 3, 経過 step, 両足 xyz 6, 観測のボール xy (world), 見えている]
                 traj.append(torch.cat([robot.data.root_pos_w[:, :2], robot.data.heading_w.unsqueeze(1), term.ball_xy(), term.target_dir_w, term.obstacle_xy(),
                                        term.foot_touched.float().unsqueeze(1), term.w.reshape(-1, 1), act[:, 12:15], raw_env.episode_length_buf.float().unsqueeze(1),
-                                       robot.data.body_link_pos_w[:, term._feet_idx, :].flatten(1)], dim=1)[:256].cpu())
+                                       robot.data.body_link_pos_w[:, term._feet_idx, :].flatten(1), term.oh_obs[term._oh_ptr][:, [0, 1, 6]]], dim=1)[:256].cpu())
             obs, _, dones, _ = env.step(act)
             for sen in sensors:
                 foot_touch |= torch.norm(sen.data.force_matrix_w, dim=-1).amax(dim=(1, 2)) > 1.0

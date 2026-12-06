@@ -112,6 +112,9 @@ class StealCommand(CommandTerm):
         self.jump_left = torch.zeros(n, device=self.device)
         self.jump_off = torch.zeros(n, 2, device=self.device)
         self.veldrop_left = torch.zeros(n, device=self.device)
+        self.near_r = torch.zeros(n, device=self.device)  # 足元の検出欠け: このエピソードの半径 [m] (0 = 無し)
+        self.near_cont = torch.zeros(n, dtype=torch.bool, device=self.device)  # 半径の内側ではずっと見えない (False = 断片的)
+        self.neardrop_left = torch.zeros(n, device=self.device)
         self.miss_left = torch.zeros(n, device=self.device)
         self.fake_left = torch.zeros(n, device=self.device)
         self.fake_off = torch.zeros(n, 2, device=self.device)
@@ -175,9 +178,10 @@ class StealCommand(CommandTerm):
         """いずれかの足がボールに触れている (接触センサのフィルタ済み力 > 閾値)。"""
         hit = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         for sensor in self.foot_sensors:
-            f = sensor.data.force_matrix_w
+            # 履歴 (物理 step ごと) の最大: センサの history_length を decimation にすると、policy step の間に終わる短い接触も拾う
+            f = sensor.data.force_matrix_w_history
             if f is not None:
-                hit |= torch.norm(f, dim=-1).amax(dim=(1, 2)) > self.cfg.foot_force_threshold
+                hit |= torch.norm(f, dim=-1).flatten(1).amax(dim=1) > self.cfg.foot_force_threshold
         return hit
 
     # -- 判定 ---------------------------------------------------------------------
@@ -342,6 +346,9 @@ class StealCommand(CommandTerm):
         # 観測の劣化と履歴 (遅延用) の初期化
         self.obs_degrade[ids] = (torch.rand(n, device=dev) < cfg.obs_degrade_prob) if m else torch.zeros(n, dtype=torch.bool, device=dev)
         self.delay[ids] = torch.randint(int(cfg.obs_delay_steps[0]), int(cfg.obs_delay_steps[1]) + 1, (n,), device=dev)
+        self.near_r[ids] = torch.empty(n, device=dev).uniform_(*cfg.near_drop_dist)
+        self.near_cont[ids] = torch.rand(n, device=dev) < cfg.near_drop_cont_prob
+        self.neardrop_left[ids] = 0.0
         if cfg.target_mode == "opp_line":
             self._target_opp_line(ids, ball_xy - pos, obs_xy - pos)
         b4 = torch.cat([ball_xy, torch.zeros(n, 2, device=dev)], dim=1)
@@ -532,6 +539,14 @@ class StealCommand(CommandTerm):
         bear = torch.atan2(rel_b[:, 1], rel_b[:, 0])
         head = bear.clamp(-cfg.neck_limit, cfg.neck_limit)
         visible = ((bear - head).abs() <= cfg.fov_half) & (torch.norm(rel_b, dim=1) >= cfg.near_blind_dist)
+        # 足元の検出欠け (2026-12-06): 自分の足や近すぎる敵に隠れる。真のボールがエピソードごとの半径の内側に居る間、
+        # ずっと (near_cont) か、断片的に (near_drop_prob で始まり near_drop_dur 続く) 見えなくなる
+        near = torch.norm(ball_true[:, :2] - root, dim=1) < self.near_r
+        start = near & ~self.near_cont & (self.neardrop_left <= 0) & (torch.rand(n, device=dev) < cfg.near_drop_prob)
+        if start.any():
+            self.neardrop_left[start] = torch.empty(int(start.sum()), device=dev).uniform_(*cfg.near_drop_dur)
+        visible &= ~(near & (self.near_cont | (self.neardrop_left > 0)))
+        self.neardrop_left = (self.neardrop_left - dt).clamp(min=0.0)
         visible |= ~deg
         self.seen_ball_w[visible] = pos_w[visible]
         hold = ~visible
@@ -735,6 +750,13 @@ class StealCommandCfg(CommandTermCfg):
     neck_limit: float = math.radians(90.0)
     fov_half: float = math.radians(52.5)
     near_blind_dist: float = 0.2
+    near_drop_dist: tuple[float, float] = (0.0, 0.0)
+    near_drop_cont_prob: float = 0.5
+    near_drop_prob: float = 0.1
+    near_drop_dur: tuple[float, float] = (0.1, 0.6)
+    """足元の検出欠け (2026-12-06、near_drop_dist = (0, 0) なら無効): 劣化ありのエピソードごとに半径を near_drop_dist から抽選し、
+    真のボールが胴体からその距離以内に居る間、near_drop_cont_prob の割合のエピソードではずっと、残りは断片的に
+    (1 step あたり near_drop_prob で始まり near_drop_dur [s] 続く) 見えなくする。見えない間は従来どおり最後に見た位置・速度 0。"""
     jump_prob: float = 0.01
     jump_mag: tuple[float, float] = (0.2, 1.0)
     jump_dur: tuple[float, float] = (0.1, 0.5)
