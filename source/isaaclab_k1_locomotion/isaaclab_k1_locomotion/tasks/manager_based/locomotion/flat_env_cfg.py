@@ -3,6 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
+from isaaclab.assets import ArticulationCfg
 from isaaclab.managers import CurriculumTermCfg as CurrTerm
 from isaaclab.managers import EventTermCfg as EventTerm
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
@@ -1215,6 +1216,46 @@ class K1FlatStancePlaneWideCfg(K1FlatStancePlanePolishCfg):
         self.curriculum.extreme_commands.params["num_steps"] = 0
         self.curriculum.extreme_commands.params["ramp_steps"] = 1
         self.commands.base_velocity.resampling_time_range = (1.0, 7.0)
+
+
+@configclass
+class K1FlatStancePlaneTallCfg(K1FlatStancePlaneWideCfg):
+    """重心高さの実験 (2026-12-06, ユーザー案): デフォルト姿勢の膝を伸ばして重心を上げる。
+
+    現行デフォルト姿勢は Hip_Pitch -0.26 / Knee 0.52 / Ankle_Pitch -0.26 (膝 29.8° の
+    クラウチ)。これを 70% (Knee 0.36 / Hip・Ankle -0.18) に伸ばす。hip = ankle = -knee/2
+    を保つので足裏は水平のまま。幾何的な高さ増は +1 cm 弱と小さいが、狙いは
+    (1) 膝の静的保持トルク減 (モーメント腕 ∝ sin(knee/2) で約 -30%) によるパワー低下、
+    (2) 実効脚長増による歩幅・速度の伸び。
+
+    **中止条件 (ユーザー指示)**: この歩行 (特に横歩き) はキーパーのセーブ方策にも使うため、
+    横移動の安定性 (y 1.9 の転倒率・立ち上がり・tilt) を大きく損なうなら不採用。
+
+    NOTE (デプロイ契約): デフォルト関節角は C++ 側にも焼き込まれており、action は
+    デフォルト角からのオフセット・obs の joint_pos も相対値。採用時は C++ の
+    デフォルト姿勢配列も同時に変えること (変え忘れてもロードは通るが挙動が壊れる)。
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+
+        # 共有の K1_LOCOMOTION_CFG.init_state を変異させないよう、新しいオブジェクトで差し替える
+        self.scene.robot.init_state = ArticulationCfg.InitialStateCfg(
+            pos=(0.0, 0.0, 0.61),
+            joint_pos={
+                ".*_Hip_Pitch": -0.18,
+                ".*_Hip_Roll": 0.0,
+                ".*_Hip_Yaw": 0.0,
+                ".*_Knee_Pitch": 0.36,
+                ".*_Ankle_Pitch": -0.18,
+                ".*_Ankle_Roll": 0.0,
+            },
+            joint_vel={".*": 0.0},
+        )
+
+        # 立位高さが +1 cm 弱上がるので、base 高さの床も合わせて持ち上げる
+        self.rewards.base_height_penalty.params["min_height"] = 0.54
+        self.rewards.base_height_penalty.params["min_height_high"] = 0.49
 
 
 @configclass
