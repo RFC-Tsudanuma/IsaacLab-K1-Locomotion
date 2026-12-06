@@ -1,0 +1,12 @@
+{"env": {
+  "commands.dribble_target.speed_stages": null,
+  "curriculum.speed_stage": null,
+  "commands.dribble_target.recover_enter_m": null,
+  "commands.dribble_target.replan_dist_m": 0.2,
+  "commands.dribble_target.replan_lockout_s": 0.5,
+  "commands.dribble_target.replan_curve_anchor_m": 1.0,
+  "commands.dribble_target.planner_polyline_prob": 0.5,
+  "commands.dribble_target.generator_no_stops": true,
+  "terminations.off_path_dribble": null,
+  "rewards.termination_penalty.params": {"term_keys": ["base_contact", "base_height", "ball_too_far"]}
+}}
