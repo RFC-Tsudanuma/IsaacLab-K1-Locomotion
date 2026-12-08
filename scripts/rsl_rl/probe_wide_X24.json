@@ -1,0 +1,6 @@
+{"env": {
+  "observations.policy.gait_phase.params.forward_gain": 0.5,
+  "observations.critic.gait_phase.params.forward_gain": 0.5,
+  "rewards.feet_phase.params.forward_gain": 0.5,
+  "curriculum.lin_vel_command.params.stages_x": [[-2.4, 2.4]]
+}}

@@ -1145,9 +1145,11 @@ class K1FlatStancePlaneWideCfg(K1FlatStancePlanePolishCfg):
         # 与え、合成は compute_cmd_phase_freq 内で max(前進, 横) (加算を積むと斜めが再び
         # 最速になるため)。forward_gain はプローブで決める (既定 0.0 = 従来挙動)。
         # NOTE: 有効化したポリシーのデプロイは C++ cmd_phase_freq() も max 合成式に変えること。
+        # forward_gain 0.5 採用 (2026-12-08 プローブ: 0.8 はクロック過多で前進 1.84 止まり、
+        # 0.5 で 2.0 指令→1.89-1.91。best_walk model_69437 世代の既定)。
         lateral_phase_freq = {
             "lateral_low": 0.5, "lateral_gain": 0.75,
-            "forward_low": 1.5, "forward_gain": 0.0,
+            "forward_low": 1.5, "forward_gain": 0.5,
         }
         self.observations.policy.gait_phase.params.update(lateral_phase_freq)
         self.observations.critic.gait_phase.params.update(lateral_phase_freq)
