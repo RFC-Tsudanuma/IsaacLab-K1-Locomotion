@@ -6,12 +6,47 @@
 
 | | |
 |---|---|
-| **現行 checkpoint** | **`model_10000.pt`** (`policy.onnx` / `policy.pt` はこれの書き出し) |
-| 現行の学習 run | `scripts/rsl_rl/logs/rsl_rl/k1_transition/2026-11-20_15-34-37_turnfast_v2_walk64440` |
-| 現行の学習ログ | `scripts/rsl_rl/turnfast_v2_nohup.log` |
-| 旧 checkpoint | `model_9000.pt` (2026-11-21 まではこちらが現行) / `model_7999.pt` (2026-09-18 まで) |
-| 旧 run | `scripts/rsl_rl/logs/rsl_rl/k1_turn/2026-09-16_03-56-13` (`turn_v11_nohup.log`) |
-| エクスポート日 | 2026-11-21 (model_10000) / 2026-11-05 (model_9000) / 2026-09-18 (model_7999) |
+| **現行 checkpoint** | **`model_10500.pt`** (`policy.onnx` / `policy.pt` はこれの書き出し) |
+| 現行の学習 run | `scripts/rsl_rl/logs/rsl_rl/k1_transition/2026-12-08_19-28-21_turnfast_v3_walk69437` |
+| 現行の学習ログ | `scripts/rsl_rl/turnfast_v3_nohup.log` |
+| 旧 checkpoint | `model_10000.pt` (2026-12-08 まで) / `model_9000.pt` (2026-11-21 まで) / `model_7999.pt` (2026-09-18 まで) |
+| 旧 run | `scripts/rsl_rl/logs/rsl_rl/k1_transition/2026-11-20_15-34-37_turnfast_v2_walk64440` (`turnfast_v2_nohup.log`) / `scripts/rsl_rl/logs/rsl_rl/k1_turn/2026-09-16_03-56-13` (`turn_v11_nohup.log`) |
+| エクスポート日 | 2026-12-08 (model_10500) / 2026-11-21 (model_10000) / 2026-11-05 (model_9000) / 2026-09-18 (model_7999) |
+
+### model_10500 (2026-12-08): 人工芝世代の歩行 expert (model_69437) 上での追加学習
+
+歩行 expert が `best_walk/model_69437.pt` (人工芝前提の地形 + 位相周波数の前進加算
+`forward_gain 0.5` + 摩擦上限 3.0 → 2.0 + パワー仕上げ) に差し替わったので、同じ
+`Isaac-Velocity-Flat-Transition-TurnFast` + `MultiExpertPPO` (learner=turn、歩行 expert を凍結) で
+`model_10000` から 500 iteration 追加学習した。**学習環境の摩擦 DR も歩行に合わせて
+U(0.3, 3.0) → U(0.3, 2.0) per_env に縮小**した (`K1FlatGatingCfg.__post_init__`)。
+位相周波数の前進加算と歩行側の報酬変更 (`feet_swing_clearance -20/0.07` など) は
+`K1FlatTransitionCfg` が `walk_ref = K1FlatStancePlaneWideCfg()` から取り込むので自動で追従する。
+地形は歴代ゲートと同じ `PLANE_HEAVY` 据え置き (歩行側の turf より凹凸が多い = 保守側)。
+
+`turn_success_rate` は 100 it で 0.90-0.94 に到達後横ばい (前世代のプラトー 0.91 と同水準)
+だったので 10500 it で停止。`base_contact` は通して 0.001-0.0015。
+
+計測 (`eval_pivot_overhead.py`、ゲートは旧 `model_2999`・歩行は 69437 で固定、
+1024 env・中央値・exit 5°・seed 0):
+
+| 進入条件 | model_10000 | model_10500 |
+|---|---|---|
+| 停止 180° | 1.10 s / 0.59 % | **0.98 s / 0.20 %** |
+| 前進 1.0 180° | 1.00 s / 0.20 % | **0.90 s** / 0.49 % |
+| 前進 2.0 180° | 1.00 s / 0.98 % | **0.94 s / 0.49 %** |
+| 前進 2.0 120° | 0.70 s / 0.29 % | **0.52 s** / 0.49 % |
+| 横 1.9 180° | 1.16 s / 1.07 % | **0.86 s** / 3.12 % |
+| 横 1.9 120° | 0.86 s / 1.17 % | **0.72 s / 0.39 %** |
+
+**横 1.9 180° の「退行」は seed ノイズ**。同条件を seed 1 で測ると旧 10000 が
+**11.52 %**、10400 が 2.34 %、10500 が 2.54 % で、2 seed 平均では新 pivot が旧の 1/3。
+この条件 (横最大速度から全反転) は転倒率の seed 分散が極端に大きいので、
+1 seed の数字で採否を判断しないこと。他条件の転倒差 0.2-0.5 % も 2-5 env 相当のノイズ帯。
+
+checkpoint 比較では速さと横 180° 転倒が連動する (10200: 1.14 s / 0.10 %、10400: 0.84 s / 1.17 %、
+10500: 0.86 s / 3.12 %)。6 条件中 5 条件で最速の 10500 を採用した。
+評価ログは scratch (`pivot_v3_*.log`) でコミットしていない。
 
 ### model_10000 (2026-11-21): 新歩行 expert (摩擦 DR 拡張 R9) 上での追加学習
 
