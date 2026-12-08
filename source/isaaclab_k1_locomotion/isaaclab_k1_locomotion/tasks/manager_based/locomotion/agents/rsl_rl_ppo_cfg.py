@@ -104,3 +104,12 @@ class K1FlatPPORunnerCfg(K1RoughPPORunnerCfg):
             raise ValueError(
                 "When using recurrent policy, please use RslRlPpoActorCriticRecurrentCfg for policy configuration."
             )
+
+
+@configclass
+class K1UnevenPPORunnerCfg(K1FlatPPORunnerCfg):
+    """不整地 (Isaac-Velocity-Uneven*-K1-v0) 用。ネットワーク/アルゴリズムは平地と同一 (checkpoint 互換)。"""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.experiment_name = "k1_uneven"

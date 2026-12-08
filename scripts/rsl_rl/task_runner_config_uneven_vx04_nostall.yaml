@@ -1,0 +1,83 @@
+# Task runner config: 0.1 m -> 0.2 m -> 0.3 m uneven terrain (NO height scan / raycast), lin_vel_x 0.0-0.4 m/s,
+# with anti-stall rewards (NoStall envs): forward-velocity shortfall penalty, no-forward-progress penalty and
+# yaw-tracking reward gated by forward progress. Terrain and command ranges are identical to the Vx04 envs,
+# so results are directly comparable with task_runner_config_uneven20cm_vx04_from10cm.yaml (which stalled).
+# Torque control, knee 112 Nm / 12.57 rad/s.
+#
+# Usage:
+#   python scripts/rsl_rl/task_runner.py --config scripts/rsl_rl/task_runner_config_uneven_vx04_nostall.yaml --dry-run
+#   python scripts/rsl_rl/task_runner.py --config scripts/rsl_rl/task_runner_config_uneven_vx04_nostall.yaml
+#
+#   [0] uneven20cm_vx04ns_from10cm  Isaac-Velocity-Uneven20cm-Vx04-NoStall-K1-v0
+#       <- most trained 0.1 m uneven torque checkpoint without height scan (112 / 12.57).
+#          Currently: vast_results/vast_20261204/k1_uneven_ds01_init_vs_scan/
+#                     2026-12-03_22-46-23_uneven10cm_from_flat_eff112_vel12p57/model_7999.pt
+#          (flat 07-19_03-39-09/model_5000 -> 0.1 m uneven +3000 it). Resumed runs keep the iteration
+#          counter, so this stage ends at model_10998.
+#   [1] uneven30cm_vx04ns_from20cm  Isaac-Velocity-Uneven30cm-Vx04-NoStall-K1-v0
+#       <- chain_resume: latest checkpoint of [0] (0.2 m, 0-0.4 m/s). Ends at model_13997.
+#
+#   Only 0.3 m (after [0] is done; completed [0] is skipped anyway):
+#   python scripts/rsl_rl/task_runner.py --config scripts/rsl_rl/task_runner_config_uneven_vx04_nostall.yaml --start-index 1
+
+base:
+  python_command: "auto"
+  train_script: "scripts/rsl_rl/train.py"
+  num_envs: 4096
+  headless: true
+  experiment_name: "k1_uneven_ds01_vx04_nostall"
+  run_name_format: "{task}_eff{effort}_vel{velocity}"
+  extra_args: []
+  override_mode: "patched_register"
+  patch_sim_limits: true
+  task_runner_log_dir: "logs/task_runner"
+  skip_completed: true
+  ignore_completed: false
+  completed_indexes_file: null
+  index_ranges: null
+  execution_order: ascending
+  resume: false
+  load_run: null
+  checkpoint: null
+
+sweep:
+  tasks:
+    - name: uneven20cm_vx04ns_from10cm
+      task: "Isaac-Velocity-Uneven20cm-Vx04-NoStall-K1-v0"   # max undulation 0.2 m, lin_vel_x 0.0-0.4 m/s, no height scan
+      max_iterations: 3000
+      checkpoint_search:
+        dirs:
+          - "logs/rsl_rl/k1_uneven_ds01_init_vs_scan"
+          - "vast_results/vast_20261204/k1_uneven_ds01_init_vs_scan"
+          - "logs/rsl_rl/k1_uneven_ds01_vel_check"
+          - "logs/rsl_rl/k1_uneven_ds01"
+        action_term: "joint_effort"
+        actuator:
+          stiffness: 0.0
+          damping: 0.0
+        match_limits: true
+        env_params:
+          max_terrain_height: 0.1
+          terrain_downsampled_scale: 0.1
+          use_height_scan_obs: false
+          observations.policy.height_scan: null
+      # skip when no matching 0.1 m checkpoint exists (do not silently train from scratch)
+      if_no_checkpoint: block
+
+    - name: uneven30cm_vx04ns_from20cm
+      task: "Isaac-Velocity-Uneven30cm-Vx04-NoStall-K1-v0"   # max undulation 0.3 m, lin_vel_x 0.0-0.4 m/s, no height scan
+      max_iterations: 3000
+      # no checkpoint/checkpoint_search -> chain_resume starts from the latest checkpoint of [0]
+      if_no_checkpoint: block
+
+  # [1] resumes from [0]; [0] uses its own checkpoint_search, which takes priority over chaining
+  chain_resume: true
+
+  joint_keys:
+    - ".*_Knee_Pitch"
+
+  effort_limit:
+    values: [112]
+
+  velocity_limit:
+    values: [12.57]

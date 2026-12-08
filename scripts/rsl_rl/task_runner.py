@@ -15,16 +15,40 @@ import shlex
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, List, Tuple
+from typing import Any, List, Tuple
 
 import yaml
 
 
 @dataclass(frozen=True)
 class SweepAxis:
-    values: List[float]
+    values: List[float | None]
+
+
+@dataclass(frozen=True)
+class TaskSpec:
+    """One stage of a sequential (continuous) training sweep."""
+
+    task: str
+    name: str
+    extra_args: tuple[str, ...] = ()
+    max_iterations: int | None = None
+    checkpoint: str | None = None
+    checkpoint_search: dict[str, Any] | None = field(default=None, compare=False)
+    # "block": skip the stage when no resume checkpoint is found, "scratch": train it from scratch.
+    if_no_checkpoint: str = "block"
+
+
+@dataclass(frozen=True)
+class SweepEntry:
+    index: int
+    task_pos: int
+    task_spec: TaskSpec
+    effort: float | None
+    velocity: float | None
+    run_name: str
 
 
 def _is_wsl() -> bool:
@@ -157,13 +181,123 @@ def _build_effort_axis(axis_cfg: dict[str, Any], default_end: float) -> SweepAxi
     return SweepAxis(values=unique_values)
 
 
-def _format_value(value: float) -> str:
+def _format_value(value: float | None) -> str:
+    if value is None:
+        return "default"
     return f"{value:g}".replace(".", "p")
 
 
-def _build_run_name(base: dict[str, Any], effort: float, velocity: float) -> str:
+def _build_run_name(
+    base: dict[str, Any],
+    effort: float | None,
+    velocity: float | None,
+    task_name: str = "",
+    multi_task: bool = False,
+) -> str:
     run_name_format = base.get("run_name_format", "knee_eff{effort}_vel{velocity}")
-    return run_name_format.format(effort=_format_value(effort), velocity=_format_value(velocity))
+    run_name = run_name_format.format(
+        effort=_format_value(effort), velocity=_format_value(velocity), task=task_name
+    )
+    # With several tasks the same effort/velocity would otherwise collide on run_name.
+    if multi_task and "{task}" not in run_name_format:
+        run_name = f"{task_name}_{run_name}"
+    return run_name
+
+
+def _default_task_name(task: str) -> str:
+    name = re.sub(r"^Isaac-", "", task)
+    name = re.sub(r"-v\d+$", "", name)
+    name = re.sub(r"[^0-9A-Za-z]+", "_", name).strip("_").lower()
+    return name or "task"
+
+
+def _build_task_specs(base: dict[str, Any], sweep: dict[str, Any]) -> list[TaskSpec]:
+    """Build the ordered task list. Without sweep.tasks, base.task is the only stage."""
+    raw_tasks = sweep.get("tasks")
+    if not raw_tasks:
+        if "task" not in base:
+            raise RuntimeError("base.task (or sweep.tasks) is required in the config.")
+        return [TaskSpec(task=str(base["task"]), name=_default_task_name(str(base["task"])))]
+    if not isinstance(raw_tasks, list):
+        raise RuntimeError("sweep.tasks must be a list.")
+
+    specs: list[TaskSpec] = []
+    for item in raw_tasks:
+        if isinstance(item, str):
+            item = {"task": item}
+        if not isinstance(item, dict) or not item.get("task"):
+            raise RuntimeError(f"Each sweep.tasks entry needs a 'task' key: {item!r}")
+        extra_args = item.get("extra_args") or []
+        if not isinstance(extra_args, list):
+            raise RuntimeError(f"sweep.tasks[].extra_args must be a list: {item!r}")
+        max_iterations = item.get("max_iterations")
+        checkpoint_search = item.get("checkpoint_search")
+        if checkpoint_search is not None:
+            if not isinstance(checkpoint_search, dict) or not checkpoint_search.get("dirs"):
+                raise RuntimeError(f"sweep.tasks[].checkpoint_search needs a 'dirs' list: {item!r}")
+            if isinstance(checkpoint_search["dirs"], str):
+                checkpoint_search = {**checkpoint_search, "dirs": [checkpoint_search["dirs"]]}
+        if_no_checkpoint = str(item.get("if_no_checkpoint", "block")).lower()
+        if if_no_checkpoint not in {"block", "scratch"}:
+            raise RuntimeError(f"sweep.tasks[].if_no_checkpoint must be 'block' or 'scratch': {item!r}")
+        specs.append(
+            TaskSpec(
+                task=str(item["task"]),
+                name=str(item.get("name") or _default_task_name(str(item["task"]))),
+                extra_args=tuple(str(arg) for arg in extra_args),
+                max_iterations=int(max_iterations) if max_iterations is not None else None,
+                checkpoint=str(item["checkpoint"]) if item.get("checkpoint") else None,
+                checkpoint_search=checkpoint_search,
+                if_no_checkpoint=if_no_checkpoint,
+            )
+        )
+    names = [spec.name for spec in specs]
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        raise RuntimeError(f"sweep.tasks names must be unique (duplicates: {duplicates}).")
+    return specs
+
+
+def _build_sweep_entries(
+    base: dict[str, Any],
+    task_specs: list[TaskSpec],
+    effort_axis: SweepAxis,
+    velocity_axis: SweepAxis,
+    multi_task: bool,
+) -> list[SweepEntry]:
+    """Order: effort -> velocity -> task, so the stages of one limit combo run back-to-back."""
+    entries: list[SweepEntry] = []
+    for effort in effort_axis.values:
+        for velocity in velocity_axis.values:
+            for task_pos, spec in enumerate(task_specs):
+                entries.append(
+                    SweepEntry(
+                        index=len(entries),
+                        task_pos=task_pos,
+                        task_spec=spec,
+                        effort=effort,
+                        velocity=velocity,
+                        run_name=_build_run_name(base, effort, velocity, spec.name, multi_task),
+                    )
+                )
+    return entries
+
+
+def _execution_entries(entries: list[SweepEntry], order: str) -> list[SweepEntry]:
+    """Keep stable indexes and task stages while ordering the limit combinations."""
+    if order == "ascending":
+        return entries
+    if order != "descending":
+        raise ValueError("execution_order must be 'ascending' or 'descending'.")
+    return sorted(
+        entries,
+        key=lambda entry: (
+            entry.effort if entry.effort is not None else float("-inf"),
+            entry.velocity if entry.velocity is not None else float("-inf"),
+            -entry.task_pos,
+        ),
+        reverse=True,
+    )
 
 
 def _train_log_root(base: dict[str, Any]) -> Path:
@@ -224,18 +358,18 @@ def _infer_resume_spec_from_checkpoint(base: dict[str, Any], checkpoint_path: Pa
 def _infer_index_from_run_name(
     run_dir_name: str,
     base: dict[str, Any],
-    sweep_entries: list[tuple[int, float, float, str]],
+    sweep_entries: list[SweepEntry],
 ) -> int | None:
-    for index, effort, velocity, run_name in sweep_entries:
-        if run_dir_name == run_name or run_dir_name.endswith(f"_{run_name}"):
-            return index
+    for entry in sweep_entries:
+        if run_dir_name == entry.run_name or run_dir_name.endswith(f"_{entry.run_name}"):
+            return entry.index
     return None
 
 
 def _state_template(
     cfg_path: Path,
     base: dict[str, Any],
-    sweep_entries: list[tuple[int, float, float, str]],
+    sweep_entries: list[SweepEntry],
     runner_log_root: Path,
 ) -> dict[str, Any]:
     now = _datetime.datetime.now().isoformat(timespec="seconds")
@@ -249,10 +383,12 @@ def _state_template(
         "task_runner_log_root": str(runner_log_root.resolve()),
         "runs": [
             {
-                "index": index,
-                "effort_limit": effort,
-                "velocity_limit": velocity,
-                "run_name": run_name,
+                "index": entry.index,
+                "task": entry.task_spec.task,
+                "task_name": entry.task_spec.name,
+                "effort_limit": entry.effort,
+                "velocity_limit": entry.velocity,
+                "run_name": entry.run_name,
                 "status": "pending",
                 "attempts": 0,
                 "train_log_dir": None,
@@ -261,7 +397,7 @@ def _state_template(
                 "resume_from": None,
                 "last_return_code": None,
             }
-            for index, effort, velocity, run_name in sweep_entries
+            for entry in sweep_entries
         ],
     }
 
@@ -284,6 +420,199 @@ def _resolve_resume_run_path(path_str: str) -> Path:
     if not path.is_absolute():
         path = (_repo_root() / path).resolve()
     return path.resolve()
+
+
+def _resolve_stage_checkpoint(template: str, entry: SweepEntry) -> tuple[Path | None, str]:
+    """Resolve sweep.tasks[].checkpoint for one sweep entry.
+
+    The template may contain {effort}/{velocity}/{task} and glob wildcards, and may point to a .pt
+    file or a run directory. Among matching run directories, the one with the most trained checkpoint
+    is used (newest wins ties), so aborted retries with only model_0.pt are not picked.
+    Returns (checkpoint, resolved_pattern).
+    """
+    pattern = template.format(
+        effort=_format_value(entry.effort), velocity=_format_value(entry.velocity), task=entry.task_spec.name
+    )
+    path = Path(pattern).expanduser()
+    if not path.is_absolute():
+        path = _repo_root() / path
+    if any(ch in str(path) for ch in "*?["):
+        anchor = Path(path.anchor)
+        candidates = sorted(anchor.glob(str(path.relative_to(anchor))))
+    else:
+        candidates = [path] if path.exists() else []
+
+    best: tuple[tuple[int, float], Path] | None = None
+    for candidate in candidates:
+        checkpoint = candidate if candidate.is_file() and candidate.suffix == ".pt" else None
+        if checkpoint is None and candidate.is_dir():
+            checkpoint = _latest_checkpoint(candidate)
+        if checkpoint is None:
+            continue
+        key = (_checkpoint_sort_key(checkpoint)[0], checkpoint.stat().st_mtime)
+        if best is None or key > best[0]:
+            best = (key, checkpoint)
+    return (best[1].resolve() if best is not None else None), str(path)
+
+
+class _LenientYamlLoader(yaml.SafeLoader):
+    """Loads IsaacLab params/env.yaml, turning python-specific tags into plain data."""
+
+
+def _lenient_yaml_construct(loader: yaml.SafeLoader, _tag_suffix: str, node: yaml.Node) -> Any:
+    if isinstance(node, yaml.MappingNode):
+        return loader.construct_mapping(node, deep=True)
+    if isinstance(node, yaml.SequenceNode):
+        return loader.construct_sequence(node, deep=True)
+    return loader.construct_scalar(node)
+
+
+_LenientYamlLoader.add_multi_constructor("", _lenient_yaml_construct)
+_RUN_ENV_PARAMS_CACHE: dict[Path, dict[str, Any] | None] = {}
+
+
+def _load_run_env_params(run_dir: Path) -> dict[str, Any] | None:
+    if run_dir not in _RUN_ENV_PARAMS_CACHE:
+        data: Any = None
+        try:
+            data = yaml.load((run_dir / "params" / "env.yaml").read_text(encoding="utf-8"), Loader=_LenientYamlLoader)
+        except (OSError, yaml.YAMLError):
+            pass
+        _RUN_ENV_PARAMS_CACHE[run_dir] = data if isinstance(data, dict) else None
+    return _RUN_ENV_PARAMS_CACHE[run_dir]
+
+
+def _per_joint_value(value: Any, joint_key: str) -> float | None:
+    if isinstance(value, dict):
+        value = value.get(joint_key)
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _run_actuator_value(params: dict[str, Any], joint_key: str, attr: str) -> float | None:
+    """Value of an actuator attribute for joint_key as recorded in a run's env.yaml (*_sim limits win)."""
+    actuators = ((params.get("scene") or {}).get("robot") or {}).get("actuators") or {}
+    for actuator in actuators.values():
+        if not isinstance(actuator, dict) or joint_key not in (actuator.get("joint_names_expr") or []):
+            continue
+        if attr in ("effort_limit", "velocity_limit"):
+            value = _per_joint_value(actuator.get(f"{attr}_sim"), joint_key)
+            return value if value is not None else _per_joint_value(actuator.get(attr), joint_key)
+        return _per_joint_value(actuator.get(attr), joint_key)
+    return None
+
+
+_MISSING = object()
+
+
+def _env_param(params: dict[str, Any], dotted_key: str) -> Any:
+    value: Any = params
+    for part in dotted_key.split("."):
+        if not isinstance(value, dict) or part not in value:
+            return _MISSING
+        value = value[part]
+    return value
+
+
+def _env_param_matches(actual: Any, expected: Any) -> bool:
+    """null matches a missing/null value; numbers are compared with a tolerance; lists element-wise."""
+    if expected is None:
+        return actual is _MISSING or actual is None
+    if actual is _MISSING:
+        return False
+    if isinstance(expected, (list, tuple)):
+        return (
+            isinstance(actual, (list, tuple))
+            and len(actual) == len(expected)
+            and all(_env_param_matches(a, e) for a, e in zip(actual, expected))
+        )
+    if isinstance(expected, (int, float)) and not isinstance(expected, bool):
+        try:
+            return abs(float(actual) - float(expected)) <= 1e-6
+        except (TypeError, ValueError):
+            return False
+    return actual == expected
+
+
+def _search_stage_checkpoint(
+    search: dict[str, Any],
+    entry: SweepEntry,
+    joint_keys: list[str],
+    default_limits: tuple[dict[str, float], dict[str, float]],
+) -> tuple[Path | None, str]:
+    """Find the most trained checkpoint whose params/env.yaml matches the stage requirements.
+
+    search keys: dirs (experiment log dirs), action_term (e.g. joint_effort = torque control),
+    actuator ({attr: value} required for every joint key, e.g. stiffness: 0.0),
+    match_limits (joint_keys effort/velocity limits must equal this sweep entry, default true),
+    env_params ({dotted.key: value} that must match params/env.yaml, e.g. max_terrain_height: 0.1;
+    null matches a missing or null entry),
+    env_params_exist ([dotted.key] that must exist and be non-null in params/env.yaml,
+    e.g. rewards.foot_clearance.params.target_clearance).
+    Returns (checkpoint, description of the criteria).
+    """
+    criteria: dict[str, float] = {}
+    for attr, value in (search.get("actuator") or {}).items():
+        criteria[str(attr)] = float(value)
+    if search.get("match_limits", True):
+        default_effort, default_velocity = default_limits
+        for attr, value, defaults in (
+            ("effort_limit", entry.effort, default_effort),
+            ("velocity_limit", entry.velocity, default_velocity),
+        ):
+            if value is not None:
+                criteria[attr] = float(value)
+            elif defaults:
+                criteria[attr] = max(defaults.values())
+    action_term = search.get("action_term")
+    env_params = search.get("env_params") or {}
+    if not isinstance(env_params, dict):
+        raise RuntimeError(f"checkpoint_search.env_params must be a mapping: {env_params!r}")
+    description = f"dirs={search['dirs']}, action_term={action_term}, {joint_keys} {criteria}"
+    if env_params:
+        description += f", env_params={env_params}"
+    env_params_exist = search.get("env_params_exist") or []
+    if isinstance(env_params_exist, str):
+        env_params_exist = [env_params_exist]
+    if not isinstance(env_params_exist, list):
+        raise RuntimeError(f"checkpoint_search.env_params_exist must be a list: {env_params_exist!r}")
+    if env_params_exist:
+        description += f", env_params_exist={env_params_exist}"
+
+    best: tuple[tuple[int, float], Path] | None = None
+    for dir_str in search["dirs"]:
+        root = Path(dir_str).expanduser()
+        if not root.is_absolute():
+            root = _repo_root() / root
+        if not root.is_dir():
+            continue
+        for run_dir in root.iterdir():
+            if not run_dir.is_dir():
+                continue
+            checkpoint = _latest_checkpoint(run_dir)
+            if checkpoint is None:
+                continue
+            params = _load_run_env_params(run_dir)
+            if params is None:
+                continue
+            if action_term and action_term not in (params.get("actions") or {}):
+                continue
+            if any(
+                (actual := _run_actuator_value(params, key, attr)) is None or abs(actual - expected) > 1e-6
+                for key in joint_keys
+                for attr, expected in criteria.items()
+            ):
+                continue
+            if not all(_env_param_matches(_env_param(params, key), value) for key, value in env_params.items()):
+                continue
+            if any(_env_param(params, str(key)) in (_MISSING, None) for key in env_params_exist):
+                continue
+            rank = (_checkpoint_sort_key(checkpoint)[0], checkpoint.stat().st_mtime)
+            if best is None or rank > best[0]:
+                best = (rank, checkpoint)
+    return (best[1].resolve() if best is not None else None), description
 
 
 def _state_path_from_resume_run(path: Path) -> Path | None:
@@ -394,11 +723,12 @@ def _ordered_from_set(values: set[int], ordered: list[int]) -> list[int]:
 def _sync_state_with_existing_logs(
     state: dict[str, Any],
     base: dict[str, Any],
-    sweep_entries: list[tuple[int, float, float, str]],
+    sweep_entries: list[SweepEntry],
     skip_completed: bool,
     keep_pending_index: int | None = None,
 ) -> None:
-    for index, _, _, run_name in sweep_entries:
+    for entry in sweep_entries:
+        index, run_name = entry.index, entry.run_name
         run = _state_run(state, index)
         latest_train_run = _find_latest_train_run_dir(base, run_name)
         if latest_train_run is None:
@@ -421,10 +751,68 @@ def _resume_spec_for_index(
     base: dict[str, Any],
     explicit_resume: dict[str, str] | None,
     explicit_resume_index: int | None,
-) -> dict[str, str] | None:
+    sweep_entries: list[SweepEntry] | None = None,
+    chain_resume: bool = False,
+    joint_keys: list[str] | None = None,
+    default_limits: tuple[dict[str, float], dict[str, float]] = ({}, {}),
+) -> tuple[dict[str, str] | None, str | None]:
+    """Return (resume_spec, blocked_reason).
+
+    Priority: CLI explicit resume > sweep.tasks[].checkpoint > sweep.tasks[].checkpoint_search
+    > chain_resume (previous stage) > none. When the chosen source has no checkpoint the stage is
+    blocked, unless sweep.tasks[].if_no_checkpoint is "scratch" (then it trains from scratch).
+    """
     if explicit_resume is not None and (explicit_resume_index is None or explicit_resume_index == index):
-        return explicit_resume
-    return None
+        return explicit_resume, None
+    if sweep_entries is None:
+        return None, None
+
+    entry = sweep_entries[index]
+    spec = entry.task_spec
+    missing_reason: str | None = None
+    if spec.checkpoint:
+        checkpoint_path, pattern = _resolve_stage_checkpoint(spec.checkpoint, entry)
+        if checkpoint_path is not None:
+            return {"checkpoint_path": str(checkpoint_path), "checkpoint": _to_cmd_path(checkpoint_path)}, None
+        missing_reason = f"sweep.tasks[{spec.name}].checkpoint: no checkpoint found for {pattern}"
+    elif spec.checkpoint_search:
+        checkpoint_path, description = _search_stage_checkpoint(
+            spec.checkpoint_search, entry, joint_keys or [], default_limits
+        )
+        if checkpoint_path is not None:
+            return {"checkpoint_path": str(checkpoint_path), "checkpoint": _to_cmd_path(checkpoint_path)}, None
+        missing_reason = f"sweep.tasks[{spec.name}].checkpoint_search: no run matched {description}"
+    elif chain_resume and entry.task_pos > 0:
+        parent = next(
+            e
+            for e in sweep_entries
+            if e.task_pos == entry.task_pos - 1 and e.effort == entry.effort and e.velocity == entry.velocity
+        )
+        parent_run = _state_run(state, parent.index)
+        parent_checkpoint: Path | None = None
+        if parent_run.get("status") == "completed" and parent_run.get("latest_checkpoint"):
+            candidate = Path(str(parent_run["latest_checkpoint"]))
+            if candidate.is_file():
+                parent_checkpoint = candidate
+        if parent_checkpoint is None:
+            parent_dir = _find_latest_train_run_dir(base, parent.run_name)
+            parent_checkpoint = _latest_checkpoint(parent_dir) if parent_dir is not None else None
+        if parent_checkpoint is not None and parent_run.get("status") not in {"failed", "blocked"}:
+            parent_checkpoint = parent_checkpoint.resolve()
+            return {
+                "checkpoint_path": str(parent_checkpoint),
+                "checkpoint": _to_cmd_path(parent_checkpoint),
+                "chained_from_index": str(parent.index),
+            }, None
+        missing_reason = (
+            f"chain_resume: previous stage [{parent.index}] {parent.run_name} has no usable checkpoint "
+            f"(status={parent_run.get('status')})"
+        )
+
+    if missing_reason is not None and spec.if_no_checkpoint == "scratch":
+        print(f"\n[{index}] {missing_reason} -> training from scratch (if_no_checkpoint: scratch)")
+        return None, None
+    return None, missing_reason
 
 
 def _build_patch_code(
@@ -616,12 +1004,13 @@ def _write_patch_script(code: str) -> Path:
 def _build_command(
     base: dict[str, Any],
     train_script: Path,
-    effort: float,
-    velocity: float,
+    effort: float | None,
+    velocity: float | None,
     joint_keys: List[str],
     effort_dict: dict[str, float],
     velocity_dict: dict[str, float],
     resume_spec: dict[str, str] | None = None,
+    entry: SweepEntry | None = None,
 ) -> List[str]:
     python_cmd = base.get("python_command", "python")
     if python_cmd == "auto":
@@ -655,7 +1044,8 @@ def _build_command(
 
     script_path = _to_cmd_path(train_script)
     cmd.append(script_path)
-    cmd += ["--task", base["task"]]
+    task = entry.task_spec.task if entry is not None else base["task"]
+    cmd += ["--task", task]
     if base.get("num_envs") is not None:
         cmd += ["--num_envs", str(base["num_envs"])]
     if base.get("headless", True):
@@ -665,12 +1055,13 @@ def _build_command(
     if experiment_name:
         cmd += ["--experiment_name", experiment_name]
 
-    run_name = _build_run_name(base, effort, velocity)
+    run_name = entry.run_name if entry is not None else _build_run_name(base, effort, velocity)
     cmd += ["--run_name", run_name]
 
     if resume_spec is not None:
         cmd.append("--resume")
-        cmd += ["--load_run", str(resume_spec["load_run"])]
+        if resume_spec.get("load_run"):
+            cmd += ["--load_run", str(resume_spec["load_run"])]
         cmd += ["--checkpoint", str(resume_spec["checkpoint"])]
     elif base.get("resume"):
         cmd.append("--resume")
@@ -683,11 +1074,20 @@ def _build_command(
     if not isinstance(extra_args, list):
         raise ValueError("base.extra_args must be a list.")
     cmd += [str(arg) for arg in extra_args]
+    # Later args win in argparse: YAML base.extra_args < per-task settings < CLI overrides.
+    if entry is not None:
+        if entry.task_spec.max_iterations is not None:
+            cmd += ["--max_iterations", str(entry.task_spec.max_iterations)]
+        cmd += list(entry.task_spec.extra_args)
+    cmd += [str(arg) for arg in (base.get("_cli_extra_args") or [])]
 
     override_mode = base.get("override_mode", "patched_register")
     if override_mode == "patched_register":
-        effort_over = {key: float(effort) for key in joint_keys}
-        velocity_over = {key: float(velocity) for key in joint_keys}
+        if effort is None and velocity is None:
+            # No limit sweep configured: run train.py as-is (keeps the env's own actuator limits).
+            return cmd
+        effort_over = {key: float(effort) for key in joint_keys} if effort is not None else {}
+        velocity_over = {key: float(velocity) for key in joint_keys} if velocity is not None else {}
         patch_sim_limits = bool(base.get("patch_sim_limits", True))
         patch_code = _build_patch_code(effort_over, velocity_over, train_script, _repo_root(), patch_sim_limits)
         patch_script = _write_patch_script(patch_code)
@@ -731,16 +1131,10 @@ def _run_command_with_log(cmd: List[str], env: dict[str, str], log_path: Path) -
         return process.wait()
 
 
-def _iter_sweep(effort_axis: SweepAxis, velocity_axis: SweepAxis) -> Iterable[Tuple[int, float, float]]:
-    index = 0
-    for effort in effort_axis.values:
-        for velocity in velocity_axis.values:
-            yield index, effort, velocity
-            index += 1
-
-
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Sweep K1 Knee_Pitch limits for IsaacLab-K1-Locomotion.")
+    parser = argparse.ArgumentParser(
+        description="Sweep K1 Knee_Pitch limits and/or run a sequence of tasks for IsaacLab-K1-Locomotion."
+    )
     parser.add_argument(
         "--config",
         type=str,
@@ -748,7 +1142,13 @@ def main() -> int:
         help="Path to task_runner_config.yaml",
     )
     parser.add_argument("--dry-run", action="store_true", help="Print commands without executing.")
-    parser.add_argument("--start-index", type=int, default=0, help="Start sweep index (0-based).")
+    parser.add_argument("--start-index", type=int, default=0, help="Minimum target sweep index (0-based, regardless of execution order).")
+    parser.add_argument(
+        "--execution-order",
+        choices=("ascending", "descending"),
+        default=None,
+        help="Limit combination order; descending runs larger effort, then larger velocity first. Task order and indexes stay unchanged.",
+    )
     parser.add_argument("--limit", type=int, default=None, help="Maximum number of runs to execute.")
     parser.add_argument("--num-envs", type=int, default=None, help="Override num_envs for this run.")
     parser.add_argument("--max-iterations", type=int, default=None, help="Override max_iterations for this run.")
@@ -805,19 +1205,20 @@ def main() -> int:
     if args.num_envs is not None:
         base["num_envs"] = args.num_envs
     if args.max_iterations is not None:
-        extra_args = list(base.get("extra_args") or [])
-        extra_args += ["--max_iterations", str(args.max_iterations)]
-        base["extra_args"] = extra_args
+        base["_cli_extra_args"] = ["--max_iterations", str(args.max_iterations)]
     if args.index_ranges is not None:
         base["index_ranges"] = args.index_ranges
     if args.ignore_completed is not None:
         base["ignore_completed"] = bool(args.ignore_completed)
     if args.completed_indexes_file is not None:
         base["completed_indexes_file"] = args.completed_indexes_file
+    if args.execution_order is not None:
+        base["execution_order"] = args.execution_order
     sweep = cfg.get("sweep") or {}
 
-    if "task" not in base:
-        raise RuntimeError("base.task is required in the config.")
+    task_specs = _build_task_specs(base, sweep)
+    multi_task = bool(sweep.get("tasks"))
+    chain_resume = bool(sweep.get("chain_resume", False))
 
     joint_keys = sweep.get("joint_keys")
     if joint_keys is None:
@@ -825,24 +1226,34 @@ def main() -> int:
     if not isinstance(joint_keys, list) or not joint_keys:
         raise RuntimeError("sweep.joint_keys must be a non-empty list.")
 
-    default_effort, default_velocity, effort_dict, velocity_dict = _load_limit_dicts(joint_keys)
-
-    effort_end_default = max(default_effort.values())
-    velocity_end_default = max(default_velocity.values())
-    effort_axis = _build_effort_axis(sweep["effort_limit"], effort_end_default)
-    velocity_axis = _build_axis(sweep["velocity_limit"], velocity_end_default)
+    # effort_limit / velocity_limit may be omitted (or null) to keep the env's own limits.
+    effort_cfg = sweep.get("effort_limit")
+    velocity_cfg = sweep.get("velocity_limit")
+    default_effort: dict[str, float] = {}
+    default_velocity: dict[str, float] = {}
+    effort_dict: dict[str, float] = {}
+    velocity_dict: dict[str, float] = {}
+    if effort_cfg is not None or velocity_cfg is not None or any(
+        spec.checkpoint_search and spec.checkpoint_search.get("match_limits", True) for spec in task_specs
+    ):
+        default_effort, default_velocity, effort_dict, velocity_dict = _load_limit_dicts(joint_keys)
+    effort_axis = (
+        _build_effort_axis(effort_cfg, max(default_effort.values())) if effort_cfg is not None else SweepAxis([None])
+    )
+    velocity_axis = (
+        _build_axis(velocity_cfg, max(default_velocity.values())) if velocity_cfg is not None else SweepAxis([None])
+    )
 
     train_script = _repo_root() / Path(base.get("train_script", "scripts/rsl_rl/train.py"))
     if not train_script.exists():
         raise RuntimeError(f"Train script not found: {train_script}")
 
-    sweep_entries = [
-        (index, effort, velocity, _build_run_name(base, effort, velocity))
-        for index, effort, velocity in _iter_sweep(effort_axis, velocity_axis)
-    ]
+    sweep_entries = _build_sweep_entries(base, task_specs, effort_axis, velocity_axis, multi_task)
+    execution_order = base.get("execution_order", "ascending")
+    execution_entries = _execution_entries(sweep_entries, execution_order)
     skip_completed = bool(base.get("skip_completed", True)) if args.skip_completed is None else bool(args.skip_completed)
     ignore_completed = bool(base.get("ignore_completed", False))
-    all_indexes = [entry[0] for entry in sweep_entries]
+    all_indexes = [entry.index for entry in execution_entries]
     max_index = max(all_indexes) if all_indexes else -1
     target_indexes = _parse_index_ranges(base.get("index_ranges"), max_index) if max_index >= 0 else set()
 
@@ -880,10 +1291,16 @@ def main() -> int:
 
     print(f"Config: {cfg_path}")
     print(f"Default joint limits: effort_limit={default_effort}, velocity_limit={default_velocity}")
+    print(f"Tasks ({len(task_specs)}): {[(spec.name, spec.task) for spec in task_specs]}")
+    print(f"Chain resume: {chain_resume}")
+    print(f"Execution order: {execution_order}")
     print(f"Sweep counts: effort={len(effort_axis.values)}, velocity={len(velocity_axis.values)}")
     print(f"Effort values: {effort_axis.values}")
     print(f"Velocity values: {velocity_axis.values}")
-    print(f"Parameter grid (index, effort, velocity): {[(idx, eff, vel) for idx, eff, vel, _ in sweep_entries]}")
+    print(
+        "Parameter grid in execution order (index, task, effort, velocity): "
+        f"{[(e.index, e.task_spec.name, e.effort, e.velocity) for e in execution_entries]}"
+    )
     if resume_state_path is not None and resume_state_path.exists():
         state = _load_state(resume_state_path)
         runner_log_root = Path(state["task_runner_log_root"])
@@ -908,11 +1325,12 @@ def main() -> int:
 
     effective_start_index = args.start_index
     if explicit_resume_index is not None:
-        effective_start_index = max(effective_start_index, explicit_resume_index)
         completed_indexes.discard(explicit_resume_index)
 
     target_indexes = {idx for idx in target_indexes if idx >= effective_start_index}
     if explicit_resume_index is not None:
+        resume_position = all_indexes.index(explicit_resume_index)
+        target_indexes.intersection_update(all_indexes[resume_position:])
         target_indexes.add(explicit_resume_index)
     if ignore_completed:
         remaining_indexes = set(target_indexes)
@@ -952,7 +1370,8 @@ def main() -> int:
     print(f"Remaining: {_ordered_from_set(remaining_indexes, all_indexes)}")
     if explicit_resume is not None:
         if explicit_resume_index is None:
-            for candidate_index, _, _, candidate_run_name in sweep_entries:
+            for candidate in execution_entries:
+                candidate_index = candidate.index
                 if candidate_index < args.start_index:
                     continue
                 candidate_state = _state_run(state, candidate_index)
@@ -975,7 +1394,9 @@ def main() -> int:
         _save_completed_indexes(completed_indexes_path, completed_indexes)
         _save_state(state, state_path)
 
-    for index, effort, velocity, run_name in sweep_entries:
+    dry_run_planned: set[int] = set()
+    for entry in execution_entries:
+        index, effort, velocity, run_name = entry.index, entry.effort, entry.velocity, entry.run_name
         if index not in target_indexes:
             continue
         if args.limit is not None and executed >= args.limit:
@@ -989,7 +1410,39 @@ def main() -> int:
             print(f"\n[{index}] skipping completed run_name={run_name}")
             continue
 
-        resume_spec = _resume_spec_for_index(state, index, base, explicit_resume, explicit_resume_index)
+        spec = entry.task_spec
+        chained_in_dry_run = (
+            args.dry_run
+            and chain_resume
+            and entry.task_pos > 0
+            and not spec.checkpoint
+            and not spec.checkpoint_search
+            and (index - 1) in dry_run_planned
+            and not (explicit_resume is not None and explicit_resume_index in (None, index))
+        )
+        if chained_in_dry_run:
+            # In a dry run the previous stage has not produced a checkpoint yet; show the planned chain.
+            placeholder = f"<latest checkpoint of [{index - 1}] {sweep_entries[index - 1].run_name}>"
+            resume_spec, blocked_reason = {"checkpoint_path": placeholder, "checkpoint": placeholder}, None
+        else:
+            resume_spec, blocked_reason = _resume_spec_for_index(
+                state,
+                index,
+                base,
+                explicit_resume,
+                explicit_resume_index,
+                sweep_entries,
+                chain_resume,
+                joint_keys,
+                (default_effort, default_velocity),
+            )
+        if blocked_reason is not None:
+            print(f"\n[{index}] blocked run_name={run_name}: {blocked_reason}")
+            if not args.dry_run:
+                state_run["status"] = "blocked"
+                state_run["last_error"] = blocked_reason
+                _save_state(state, state_path)
+            continue
         cmd = _build_command(
             base,
             train_script,
@@ -999,24 +1452,32 @@ def main() -> int:
             effort_dict,
             velocity_dict,
             resume_spec=resume_spec,
+            entry=entry,
         )
         attempts = int(state_run.get("attempts") or 0) + 1
         suffix = "" if attempts == 1 else f"_attempt{attempts}"
-        log_path = runner_log_root / f"{index:04d}_eff{_format_value(effort)}_vel{_format_value(velocity)}{suffix}.log"
-        print(f"\n[{index}] effort_limit={effort}, velocity_limit={velocity}")
+        task_prefix = f"{entry.task_spec.name}_" if multi_task else ""
+        log_path = (
+            runner_log_root
+            / f"{index:04d}_{task_prefix}eff{_format_value(effort)}_vel{_format_value(velocity)}{suffix}.log"
+        )
+        print(f"\n[{index}] task={entry.task_spec.task} ({entry.task_spec.name}), effort_limit={effort}, velocity_limit={velocity}")
         print(f"Run name: {run_name}")
         if resume_spec is not None:
             print(
                 "Resume: "
-                f"load_run={resume_spec['load_run']}, "
+                f"load_run={resume_spec.get('load_run')}, "
                 f"checkpoint={resume_spec['checkpoint']}, "
                 f"path={resume_spec['checkpoint_path']}"
             )
+        else:
+            print("Resume: none (train from scratch)")
         print("Command:", " ".join(cmd))
         print(f"Log: {log_path}")
 
         executed += 1
         if args.dry_run:
+            dry_run_planned.add(index)
             continue
 
         state_run["status"] = "running"

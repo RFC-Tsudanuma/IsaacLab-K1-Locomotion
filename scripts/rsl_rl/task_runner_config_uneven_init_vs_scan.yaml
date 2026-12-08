@@ -1,0 +1,94 @@
+# Task runner config: which helps more on 0.1 m uneven terrain (torque control, knee 112 Nm / 12.57 rad/s)?
+#   (A) start from the most trained 0.1 m uneven-terrain torque-control checkpoint (same knee limits)
+#   (B) add a terrain height scan (RayCaster) to the observations, trained from scratch
+#   (C) start from the most trained FLAT torque-control checkpoint with the foot_clearance reward (same knee limits)
+#
+# Usage:
+#   python scripts/rsl_rl/task_runner.py --config scripts/rsl_rl/task_runner_config_uneven_init_vs_scan.yaml --dry-run
+#   python scripts/rsl_rl/task_runner.py --config scripts/rsl_rl/task_runner_config_uneven_init_vs_scan.yaml
+#
+# Stages run back-to-back and are independent (no checkpoint is passed between them):
+#   [0] uneven10cm_init       Isaac-Velocity-Uneven10cm-K1-v0       <- most trained 0.1 m uneven torque run (112 / 12.57)
+#   [1] uneven10cm_scan       Isaac-Velocity-Uneven10cm-Scan-K1-v0  <- scratch (obs 49 + 187 height scan)
+#   [2] uneven10cm_from_flat  Isaac-Velocity-Uneven10cm-K1-v0       <- most trained flat torque run with foot_clearance (112 / 12.57)
+# All: max undulation 0.1 m, bump spacing 0.1 m, lin_vel_x 0.0-1.0 m/s, same rewards.
+# Baseline (no init, no scan): logs/rsl_rl/k1_uneven_ds01_vel_check/2026-12-03_02-02-40_uneven10cm_eff112_vel12p57_scratch
+
+base:
+  python_command: "auto"
+  train_script: "scripts/rsl_rl/train.py"
+  num_envs: 4096
+  headless: true
+  experiment_name: "k1_uneven_ds01_init_vs_scan"
+  run_name_format: "{task}_eff{effort}_vel{velocity}"
+  extra_args: []
+  override_mode: "patched_register"
+  patch_sim_limits: true
+  task_runner_log_dir: "logs/task_runner"
+  skip_completed: true
+  ignore_completed: false
+  completed_indexes_file: null
+  index_ranges: null
+  resume: false
+  load_run: null
+  checkpoint: null
+
+sweep:
+  tasks:
+    - name: uneven10cm_init
+      task: "Isaac-Velocity-Uneven10cm-K1-v0"
+      # resumed runs keep the iteration counter (e.g. model_2999 -> model_5998)
+      max_iterations: 3000
+      # most trained run on 0.1 m uneven terrain (bump spacing 0.1 m, no height scan obs),
+      # torque control, knee limits = this sweep entry (112 Nm / 12.57 rad/s)
+      checkpoint_search:
+        dirs:
+          - "logs/rsl_rl/k1_uneven_ds01_vel_check"
+          - "logs/rsl_rl/k1_uneven_ds01"
+          - "logs/rsl_rl/k1_uneven_ds01_knee_sweep"
+        action_term: "joint_effort"
+        actuator:
+          stiffness: 0.0
+          damping: 0.0
+        match_limits: true
+        env_params:
+          max_terrain_height: 0.1
+          terrain_downsampled_scale: 0.1
+          observations.policy.height_scan: null
+      # skip this stage if no matching 0.1 m uneven torque checkpoint exists
+      if_no_checkpoint: block
+    - name: uneven10cm_scan
+      task: "Isaac-Velocity-Uneven10cm-Scan-K1-v0"
+      max_iterations: 3000
+    - name: uneven10cm_from_flat
+      task: "Isaac-Velocity-Uneven10cm-K1-v0"
+      # resumed runs keep the iteration counter (e.g. model_5000 -> model_7999)
+      max_iterations: 3000
+      # most trained FLAT run, torque control, knee limits = this sweep entry (112 Nm / 12.57 rad/s),
+      # trained with the foot_clearance (target_clearance) reward term
+      checkpoint_search:
+        dirs: ["logs/rsl_rl/k1_flat"]
+        action_term: "joint_effort"
+        actuator:
+          stiffness: 0.0
+          damping: 0.0
+        match_limits: true
+        env_params:
+          scene.terrain.terrain_type: "plane"
+          observations.policy.height_scan: null
+        env_params_exist:
+          - "rewards.foot_clearance.params.target_clearance"
+      # skip this stage if no matching flat torque checkpoint exists
+      if_no_checkpoint: block
+
+  # false: stage [1] does not resume from stage [0]
+  chain_resume: false
+
+  joint_keys:
+    - ".*_Knee_Pitch"
+
+  effort_limit:
+    values: [112]
+
+  velocity_limit:
+    values: [12.57]

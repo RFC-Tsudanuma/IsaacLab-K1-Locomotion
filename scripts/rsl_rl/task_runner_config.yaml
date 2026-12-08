@@ -26,6 +26,10 @@ base:
   # Empty/null means all indexes in the generated sweep.
   # CLI override: --index-ranges 0-10,20-30
   index_ranges: null
+  # descending runs larger effort, then larger velocity first; task stages keep their order.
+  # Indexes/completed records stay unchanged. --start-index remains a minimum index filter.
+  # CLI override: --execution-order descending (ascending preserves the configured axis order).
+  execution_order: ascending
   # CLI override: --ignore-completed
   # CLI takes priority over YAML.
 
@@ -35,10 +39,26 @@ base:
   checkpoint: null
 
 sweep:
+  # Optional: sequential / continuous training over several tasks (see task_runner_config_uneven.yaml).
+  # When set, base.task is ignored and each effort/velocity combo runs every task in order.
+  # tasks:
+  #   - name: flat
+  #     task: "Isaac-Velocity-Flat-K1-v0"
+  #   - name: uneven10cm
+  #     task: "Isaac-Velocity-Uneven10cm-K1-v0"   # also Uneven20cm / Uneven30cm
+  #     max_iterations: 3000
+  #     extra_args: []
+  #     checkpoint: null   # .pt / run dir / glob to start this stage from (overrides chain_resume);
+  #                        # {effort} {velocity} {task} are filled per sweep entry
+  #     checkpoint_search: # or: pick the most trained matching run by params/env.yaml (see uneven config)
+  #     if_no_checkpoint: block   # or scratch: train the stage from scratch when nothing is found
+  # chain_resume: true     # resume each stage from the previous stage's latest checkpoint
+
   # Target regex keys in actuator dict (Knee_Pitch only)
   joint_keys:
     - ".*_Knee_Pitch"
 
+  # effort_limit / velocity_limit can be removed to keep the env's own limits (no sweep).
   # If end is "default", the value is taken from the env config
   effort_limit:
     start: 10

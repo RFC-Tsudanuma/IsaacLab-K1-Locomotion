@@ -104,15 +104,66 @@ def _mirror_joints(joint_data: torch.Tensor) -> torch.Tensor:
     return out * sign
 
 
-def _mirror_policy_obs(obs: torch.Tensor) -> torch.Tensor:
-    """ポリシー観測 (N, 49) を矢状面に対して左右反転する。"""
-    if obs.shape[-1] != _POLICY_OBS_DIM:
+# 49 次元の後ろに追加された RayCaster 地形観測 (height_scan) の左右反転用インデックス (obs 次元ごとにキャッシュ)
+_EXTRA_PERM_CACHE: dict = {}
+
+
+def _extra_obs_mirror_perm(env, obs_dim: int, device: torch.device) -> torch.Tensor:
+    """49 次元以降の観測項 (RayCaster の高さ観測のみ対応) を左右反転する並べ替えインデックスを返す。
+
+    各レイの開始位置 (x, y) に対し (x, -y) のレイを対応させる。高さは左右反転で符号が変わらない。
+    """
+    key = (obs_dim, device)
+    perm = _EXTRA_PERM_CACHE.get(key)
+    if perm is not None:
+        return perm
+
+    unwrapped = getattr(env, "unwrapped", env) if env is not None else None
+    if unwrapped is None or not hasattr(unwrapped, "observation_manager"):
         raise ValueError(
-            f"symmetry: ポリシー観測の次元が想定 ({_POLICY_OBS_DIM}) と異なります: {obs.shape[-1]}。"
+            f"symmetry: ポリシー観測の次元が想定 ({_POLICY_OBS_DIM}) と異なり、env から追加項を特定できません: {obs_dim}。"
+        )
+    om = unwrapped.observation_manager
+    names = om.active_terms["policy"]
+    dims = om.group_obs_term_dim["policy"]
+    term_cfgs = om._group_obs_term_cfgs["policy"]
+
+    offset = 0
+    perm_list: list[int] = []
+    for name, dim, term_cfg in zip(names, dims, term_cfgs):
+        size = int(torch.tensor(dim).prod().item())
+        if offset >= _POLICY_OBS_DIM:
+            sensor_cfg = (term_cfg.params or {}).get("sensor_cfg")
+            sensor = unwrapped.scene.sensors.get(sensor_cfg.name) if sensor_cfg is not None else None
+            if sensor is None or not hasattr(sensor, "ray_starts") or sensor.num_rays != size:
+                raise ValueError(f"symmetry: 観測項 '{name}' の左右反転方法が未定義です (RayCaster の高さ観測のみ対応)。")
+            xy = sensor.ray_starts[0, :, :2]
+            mirrored = xy * torch.tensor([1.0, -1.0], device=xy.device)
+            dist = (mirrored.unsqueeze(1) - xy.unsqueeze(0)).abs().amax(dim=-1)
+            min_dist, idx = dist.min(dim=1)
+            if float(min_dist.max()) > 1.0e-4:
+                raise ValueError(f"symmetry: 観測項 '{name}' のレイ配置が左右対称 (y=0 基準) ではありません。")
+            perm_list.extend((offset + idx).tolist())
+        offset += size
+    if offset != obs_dim or len(perm_list) != obs_dim - _POLICY_OBS_DIM:
+        raise ValueError(f"symmetry: 観測項の次元合計 ({offset}) が観測次元 ({obs_dim}) と一致しません。")
+
+    perm = torch.tensor(perm_list, device=device, dtype=torch.long)
+    _EXTRA_PERM_CACHE[key] = perm
+    return perm
+
+
+def _mirror_policy_obs(obs: torch.Tensor, env=None) -> torch.Tensor:
+    """ポリシー観測 (N, 49 [+ 地形高さ観測]) を矢状面に対して左右反転する。"""
+    if obs.shape[-1] < _POLICY_OBS_DIM:
+        raise ValueError(
+            f"symmetry: ポリシー観測の次元が想定 ({_POLICY_OBS_DIM}) より小さいです: {obs.shape[-1]}。"
             " mdp/symmetry.py のスライス定義を K1PolicyCfg に合わせて更新してください。"
         )
 
     out = obs.clone()
+    if obs.shape[-1] > _POLICY_OBS_DIM:
+        out[:, _POLICY_OBS_DIM:] = obs[:, _extra_obs_mirror_perm(env, obs.shape[-1], obs.device)]
     consts = _mirror_consts(out.device, out.dtype)
 
     # base_ang_vel: roll(x), yaw(z) を反転
@@ -149,7 +200,7 @@ def compute_symmetric_states(
     mirror loss のみを有効化している。
 
     Args:
-        env: 環境インスタンス (本関数では未使用だが rsl-rl の規約に合わせて受け取る)。
+        env: 環境インスタンス。49 次元より後ろの地形高さ観測の左右対応を求めるのに使う。
         obs: 観測の TensorDict。None の場合は観測を変換しない。
         actions: 行動テンソル (N, 12)。None の場合は行動を変換しない。
 
@@ -164,7 +215,7 @@ def compute_symmetric_states(
         # policy グループのみ反転する。critic グループ (特権情報) は mirror loss の
         # 計算経路 (act_inference) では参照されないため、複製したまま据え置く。
         obs_aug["policy"][:batch_size] = obs["policy"][:]
-        obs_aug["policy"][batch_size:] = _mirror_policy_obs(obs["policy"])
+        obs_aug["policy"][batch_size:] = _mirror_policy_obs(obs["policy"], env)
     else:
         obs_aug = None
 

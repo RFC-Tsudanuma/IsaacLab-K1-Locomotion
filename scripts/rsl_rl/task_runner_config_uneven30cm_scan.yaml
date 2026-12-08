@@ -1,0 +1,46 @@
+# Task runner config: 0.3 m uneven terrain WITH terrain height scan (RayCaster) observations,
+# trained from scratch (no initial model). Torque control, knee 112 Nm / 12.57 rad/s.
+#
+# Usage:
+#   python scripts/rsl_rl/task_runner.py --config scripts/rsl_rl/task_runner_config_uneven30cm_scan.yaml --dry-run
+#   python scripts/rsl_rl/task_runner.py --config scripts/rsl_rl/task_runner_config_uneven30cm_scan.yaml
+#
+#   [0] uneven30cm_scan  Isaac-Velocity-Uneven30cm-Scan-K1-v0  <- scratch (obs 49 + 187 height scan)
+# Max undulation 0.3 m, bump spacing 0.1 m, lin_vel_x 0.0-1.0 m/s, same rewards as the other uneven envs.
+# Comparison (no scan, scratch): logs/rsl_rl/k1_uneven_ds01/2026-12-02_03-21-37_uneven30cm_eff112_vel12p57_scratch
+
+base:
+  python_command: "auto"
+  train_script: "scripts/rsl_rl/train.py"
+  num_envs: 4096
+  headless: true
+  experiment_name: "k1_uneven_ds01_scan"
+  run_name_format: "{task}_eff{effort}_vel{velocity}_scratch"
+  extra_args: []
+  override_mode: "patched_register"
+  patch_sim_limits: true
+  task_runner_log_dir: "logs/task_runner"
+  skip_completed: true
+  ignore_completed: false
+  completed_indexes_file: null
+  index_ranges: null
+  resume: false
+  load_run: null
+  checkpoint: null
+
+sweep:
+  tasks:
+    - name: uneven30cm_scan
+      task: "Isaac-Velocity-Uneven30cm-Scan-K1-v0"
+      max_iterations: 3000
+
+  chain_resume: false
+
+  joint_keys:
+    - ".*_Knee_Pitch"
+
+  effort_limit:
+    values: [112]
+
+  velocity_limit:
+    values: [12.57]

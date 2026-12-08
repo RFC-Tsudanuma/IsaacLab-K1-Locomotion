@@ -1,0 +1,78 @@
+# Task runner config: K1 0.1 m uneven terrain (torque control, no height scan) for every knee
+# effort/velocity limit combo. Each combo starts from the FLAT torque-control run with the SAME knee
+# limits in vast_results/vast_20261208_flat_ABC (k1_flat_torque_knee_sweep{,_worker_b,_worker_c}).
+#
+# Usage:
+#   python scripts/rsl_rl/task_runner.py --config scripts/rsl_rl/task_runner_config_uneven10cm_from_flat_abc.yaml --dry-run
+#   python scripts/rsl_rl/task_runner.py --config scripts/rsl_rl/task_runner_config_uneven10cm_from_flat_abc.yaml
+#   (only some combos: add --index-ranges 0-3; the indexes are printed by --dry-run)
+#   (large limits first: add --execution-order descending; indexes stay unchanged)
+#
+#   [0]  eff10/vel5      uneven10cm <- flat_knee_eff10_vel5/model_4999.pt
+#   [1]  eff10/vel10     uneven10cm <- flat_knee_eff10_vel10/model_4999.pt
+#   ...
+#   [20] eff112/vel12.57 uneven10cm <- flat_knee_eff112_vel12p57/model_4999.pt
+# Resumed runs keep the iteration counter (model_4999 -> model_7999).
+# Terrain: max undulation 0.1 m, bump spacing 0.1 m, lin_vel_x 0.0-1.0 m/s (Isaac-Velocity-Uneven10cm-K1-v0).
+#
+# The flat runs must exist under the dirs below (relative to the repo root). On a remote machine,
+# copy at least params/ and the latest model_*.pt of each run directory there.
+
+base:
+  python_command: "auto"
+  train_script: "scripts/rsl_rl/train.py"
+  num_envs: 4096
+  headless: true
+  experiment_name: "k1_uneven10cm_from_flat_abc"
+  run_name_format: "{task}_knee_eff{effort}_vel{velocity}"
+  extra_args: []
+  override_mode: "patched_register"
+  patch_sim_limits: true
+  task_runner_log_dir: "logs/task_runner"
+  skip_completed: true
+  ignore_completed: false
+  completed_indexes_file: null
+  index_ranges: null
+  execution_order: ascending   # or override with --execution-order descending
+  resume: false
+  load_run: null
+  checkpoint: null
+
+sweep:
+  tasks:
+    - name: uneven10cm_from_flat
+      task: "Isaac-Velocity-Uneven10cm-K1-v0"
+      max_iterations: 3000
+      # flat torque-control run whose knee effort/velocity limits equal this sweep entry
+      checkpoint_search:
+        dirs:
+          - "vast_results/vast_20261208_flat_ABC/logs/rsl_rl/k1_flat_torque_knee_sweep"
+          - "vast_results/vast_20261208_flat_ABC/logs/rsl_rl/k1_flat_torque_knee_sweep_worker_b"
+          - "vast_results/vast_20261208_flat_ABC/logs/rsl_rl/k1_flat_torque_knee_sweep_worker_c"
+        action_term: "joint_effort"
+        actuator:
+          stiffness: 0.0
+          damping: 0.0
+        match_limits: true
+        env_params:
+          scene.terrain.terrain_type: "plane"
+          observations.policy.height_scan: null
+      # skip (do not train from scratch) if the matching flat run is missing
+      if_no_checkpoint: block
+
+  chain_resume: false
+
+  joint_keys:
+    - ".*_Knee_Pitch"
+
+  # Same sweep as task_runner_config_flat_torque.yaml: 10, 20, 40, 60, 80, 100, 112 Nm x 5, 10, 12.57 rad/s
+  effort_limit:
+    start: 10
+    first_step: 10
+    step_after_first: 20
+    end: default
+
+  velocity_limit:
+    start: 5
+    step: 5
+    end: default

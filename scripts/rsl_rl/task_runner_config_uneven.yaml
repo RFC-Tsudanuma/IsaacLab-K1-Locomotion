@@ -1,0 +1,95 @@
+# Task runner config: K1 sequential (continuous) training on uneven terrain 0.1 m -> 0.2 m -> 0.3 m
+#
+# Usage:
+#   python scripts/rsl_rl/task_runner.py --config scripts/rsl_rl/task_runner_config_uneven.yaml --dry-run
+#   python scripts/rsl_rl/task_runner.py --config scripts/rsl_rl/task_runner_config_uneven.yaml
+#
+# For every knee effort/velocity limit combo (same sweep as task_runner_config.yaml) the stages run
+# back-to-back with the same limits:
+#   [0] eff10/vel5  uneven10cm  <- most trained flat TORQUE-control run with the same knee limits
+#                                  (searched in logs/rsl_rl/k1_flat and k1_flat_knee_sweep by params/env.yaml;
+#                                   trained from scratch if none exists)
+#   [1] eff10/vel5  uneven20cm  <- [0]
+#   [2] eff10/vel5  uneven30cm  <- [1]
+#   [3] eff10/vel10 uneven10cm  ...
+# All stages use the same torque-control (JointEffortAction) K1 policy with identical observation
+# dimensions, so each stage can resume from the previous stage's checkpoint.
+
+base:
+  python_command: "auto"
+  train_script: "scripts/rsl_rl/train.py"
+  num_envs: 4096
+  headless: true
+  # terrain bump spacing 0.1 m (IsaacLab default). Runs with the old 0.5 m spacing are in k1_uneven_knee_sweep.
+  experiment_name: "k1_uneven_ds01_knee_sweep"
+  # {task} = sweep.tasks[].name, {effort}/{velocity} = knee limits ("default" when not swept)
+  run_name_format: "{task}_knee_eff{effort}_vel{velocity}"
+  extra_args: []
+  override_mode: "patched_register"
+  patch_sim_limits: true
+  task_runner_log_dir: "logs/task_runner"
+  skip_completed: true
+  ignore_completed: false
+  completed_indexes_file: null
+  # e.g. ["54-56"] to run only 112Nm / 12.57rad/s (indexes are printed by --dry-run)
+  index_ranges: null
+  # Applies only to stages that have no other resume source.
+  resume: false
+  load_run: null
+  checkpoint: null
+
+sweep:
+  # Stages are run in this order for each effort/velocity combo. Per-stage keys:
+  #   task (required), name (used in run_name / logs), max_iterations, extra_args,
+  #   checkpoint: .pt file, run directory or glob to start this stage from.
+  #               {effort} {velocity} {task} are filled per sweep entry. For a glob / several runs,
+  #               the run with the most trained checkpoint is used.
+  #   checkpoint_search: pick the most trained run whose params/env.yaml matches:
+  #     dirs:         experiment log dirs to search
+  #     action_term:  required action term (joint_effort = torque control, joint_pos = position control)
+  #     actuator:     required actuator values for joint_keys (stiffness/damping 0 = pure torque)
+  #     match_limits: joint_keys effort/velocity limits must equal this sweep entry (default true)
+  #   if_no_checkpoint: block (default; skip the stage) | scratch (train the stage from scratch)
+  #   Resume priority: checkpoint > checkpoint_search > chain_resume (previous stage).
+  #   To always start the uneven chain from scratch, remove checkpoint_search from uneven10cm.
+  tasks:
+    # To also train flat inside this chain, add this stage first and remove checkpoint_search below:
+    # - name: flat
+    #   task: "Isaac-Velocity-Flat-K1-v0"
+    - name: uneven10cm
+      task: "Isaac-Velocity-Uneven10cm-K1-v0"
+      max_iterations: 3000
+      checkpoint_search:
+        dirs: ["logs/rsl_rl/k1_flat", "logs/rsl_rl/k1_flat_knee_sweep"]
+        action_term: "joint_effort"
+        actuator:
+          stiffness: 0.0
+          damping: 0.0
+        match_limits: true
+      if_no_checkpoint: scratch
+    - name: uneven20cm
+      task: "Isaac-Velocity-Uneven20cm-K1-v0"
+      max_iterations: 3000
+    - name: uneven30cm
+      task: "Isaac-Velocity-Uneven30cm-K1-v0"
+      max_iterations: 3000
+
+  # true: each stage resumes from the latest checkpoint of the previous stage (same effort/velocity).
+  # If the previous stage failed or has no checkpoint, later stages are marked "blocked".
+  chain_resume: true
+
+  # Target regex keys in actuator dict (Knee_Pitch only)
+  joint_keys:
+    - ".*_Knee_Pitch"
+
+  # Same sweep as task_runner_config.yaml. Remove both blocks to keep the env's own limits.
+  effort_limit:
+    start: 10
+    first_step: 10
+    step_after_first: 20
+    end: default
+
+  velocity_limit:
+    start: 5
+    step: 5
+    end: default

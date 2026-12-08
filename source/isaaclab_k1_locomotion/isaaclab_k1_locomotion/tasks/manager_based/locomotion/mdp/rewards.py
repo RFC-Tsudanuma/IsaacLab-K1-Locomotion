@@ -26,6 +26,25 @@ from .events import get_phase_freq, get_gait_phase
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
 
+def ground_height_from_scanner(env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg, reduce: str = "mean") -> torch.Tensor:
+    """RayCaster の地面ヒット高さを env 毎に集約して返す (E,)。
+
+    地形外に出てレイが外れた (inf/nan) 要素は除外し、全レイが外れた env は 0 (平地相当) を返す。
+    reduce: "mean" (平均) または "max" (最も高い地点)。
+    """
+    sensor = env.scene[sensor_cfg.name]
+    hits_z = sensor.data.ray_hits_w[..., 2]
+    valid = torch.isfinite(hits_z)
+    has_valid = valid.any(dim=1)
+    if reduce == "max":
+        ground = torch.where(valid, hits_z, torch.full_like(hits_z, -float("inf"))).max(dim=1).values
+    elif reduce == "mean":
+        ground = torch.where(valid, hits_z, torch.zeros_like(hits_z)).sum(dim=1) / valid.sum(dim=1).clamp(min=1)
+    else:
+        raise ValueError(f"Unsupported reduce: {reduce}")
+    return torch.where(has_valid, ground, torch.zeros_like(ground))
+
+
 def minimum_height(env: ManagerBasedRLEnv, min_height: float = 0.47, 
                     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
                     sensor_cfg: SceneEntityCfg = None) -> torch.Tensor:
@@ -34,9 +53,8 @@ def minimum_height(env: ManagerBasedRLEnv, min_height: float = 0.47,
     """
     asset = env.scene[asset_cfg.name]
     if sensor_cfg is not None:  # これはRaycasterである必要あり.roughの場合に使う
-        sensor = env.scene[sensor_cfg.name]
         # Adjust the target height using the sensor data
-        adjusted_min_height = min_height + torch.mean(sensor.data.ray_hits_w[..., 2], dim=1)
+        adjusted_min_height = min_height + ground_height_from_scanner(env, sensor_cfg, reduce="mean")
     else:
         # Use the provided target height directly for flat terrain
         adjusted_min_height = min_height
@@ -354,19 +372,31 @@ def foot_clearance_ji(
     high_speed: float = 1.8,
     low_freq: float = 1.5,
     high_freq: float = 2.0,
+    left_foot_sensor_cfg: SceneEntityCfg | None = None,
+    right_foot_sensor_cfg: SceneEntityCfg | None = None,
 ) -> torch.Tensor:
     """遊脚にのみ高さ追従報酬を与える関数
 
     遊脚判定は ``feet_phase`` と同じ規約（位相オシレータの desired stance、
     コマンド速度が ``cmd_threshold`` 未満の時は両足 stance 扱い）。
+
+    ``left/right_foot_sensor_cfg`` (各足に付けた RayCaster) を指定すると、足直下の
+    地面の最高点からの相対高さで評価する (不整地用)。省略時はワールド z (平地用)。
     """
     asset = env.scene["robot"]
 
     left_foot_idx = asset.find_bodies("left_foot_link")[0][0]
     right_foot_idx = asset.find_bodies("right_foot_link")[0][0]
 
-    right_foot_height_err = torch.exp(-torch.square(target_clearance - asset.data.body_pos_w[:, right_foot_idx, 2]) / (sigma **2))
-    left_foot_height_err = torch.exp(-torch.square(target_clearance - asset.data.body_pos_w[:, left_foot_idx, 2]) / (sigma **2))
+    right_foot_z = asset.data.body_pos_w[:, right_foot_idx, 2]
+    left_foot_z = asset.data.body_pos_w[:, left_foot_idx, 2]
+    if right_foot_sensor_cfg is not None:
+        right_foot_z = right_foot_z - ground_height_from_scanner(env, right_foot_sensor_cfg, reduce="max")
+    if left_foot_sensor_cfg is not None:
+        left_foot_z = left_foot_z - ground_height_from_scanner(env, left_foot_sensor_cfg, reduce="max")
+
+    right_foot_height_err = torch.exp(-torch.square(target_clearance - right_foot_z) / (sigma **2))
+    left_foot_height_err = torch.exp(-torch.square(target_clearance - left_foot_z) / (sigma **2))
 
     # feet_phase / phase_obs と同じ積分位相を使い、コマンド変更時の位相飛びを防ぐ。
     phase_left = get_gait_phase(env, command_name, low_speed, high_speed, low_freq, high_freq)
@@ -1364,7 +1394,76 @@ def zmp_support_center(
     any_contact = in_contact.any(1)
     return torch.where(any_contact, reward, torch.zeros_like(reward))
 
+
+def _commanded_and_actual_vx(
+    env: ManagerBasedRLEnv, command_name: str, asset_cfg: SceneEntityCfg
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """(指令 vx, yaw フレームでの実 vx) を返す。"""
+    asset = env.scene[asset_cfg.name]
+    cmd_vx = env.command_manager.get_command(command_name)[:, 0]
+    vel_yaw = quat_apply_inverse(yaw_quat(asset.data.root_quat_w), asset.data.root_lin_vel_w[:, :3])
+    return cmd_vx, vel_yaw[:, 0]
+
+
+def forward_progress_ratio(
+    env: ManagerBasedRLEnv,
+    command_name: str = "base_velocity",
+    min_command: float = 0.1,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    """前進指令に対する達成率 clip(実 vx / 指令 vx, 0, 1)。指令 vx <= min_command の env は 1。"""
+    cmd_vx, vx = _commanded_and_actual_vx(env, command_name, asset_cfg)
+    commanded = cmd_vx > min_command
+    ratio = torch.clamp(vx / torch.where(commanded, cmd_vx, torch.ones_like(cmd_vx)), 0.0, 1.0)
+    return torch.where(commanded, ratio, torch.ones_like(ratio))
+
+
+def lin_vel_x_shortfall(
+    env: ManagerBasedRLEnv,
+    command_name: str = "base_velocity",
+    min_command: float = 0.1,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    """前進速度の不足量 max(0, 指令 vx - 実 vx) [m/s] (指令 vx > min_command の env のみ)。負の重みで使う。
+
+    exp 型の追従報酬は誤差が大きいと勾配がほぼ消えるため、静止時にも「もっと前へ」の線形な信号を残す。
+    """
+    cmd_vx, vx = _commanded_and_actual_vx(env, command_name, asset_cfg)
+    shortfall = torch.clamp(cmd_vx - vx, min=0.0)
+    return torch.where(cmd_vx > min_command, shortfall, torch.zeros_like(shortfall))
+
+
+def no_forward_progress(
+    env: ManagerBasedRLEnv,
+    command_name: str = "base_velocity",
+    min_command: float = 0.1,
+    progress_threshold: float = 0.25,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    """前進指令があるのに実 vx が指令の ``progress_threshold`` 倍未満なら 1 (静止・その場旋回の検出)。負の重みで使う。"""
+    cmd_vx, vx = _commanded_and_actual_vx(env, command_name, asset_cfg)
+    stalled = (cmd_vx > min_command) & (vx < progress_threshold * cmd_vx)
+    return stalled.float()
+
+
+def track_ang_vel_z_world_exp_progress_gated(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    std: float,
+    min_command: float = 0.1,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    """yaw 角速度追従 exp(-err²/std²) に前進達成率を掛けたもの。
+
+    その場旋回だけで旋回追従の報酬を満点で取れないようにする (前進指令が無い env では通常の追従報酬と同じ)。
+    """
+    asset = env.scene[asset_cfg.name]
+    ang_err = torch.square(env.command_manager.get_command(command_name)[:, 2] - asset.data.root_ang_vel_w[:, 2])
+    tracking = torch.exp(-ang_err / std**2)
+    return tracking * forward_progress_ratio(env, command_name, min_command, asset_cfg)
+
 __all__ = [
+    "ground_height_from_scanner",
     "minimum_height",
     "track_lin_vel_xy_discrete_exp",
     "track_ang_vel_z_discrete_exp",
@@ -1381,4 +1480,8 @@ __all__ = [
     "feet_landing_vel",
     "compute_zmp_xy",
     "zmp_support_center",
+    "forward_progress_ratio",
+    "lin_vel_x_shortfall",
+    "no_forward_progress",
+    "track_ang_vel_z_world_exp_progress_gated",
 ]

@@ -1,0 +1,68 @@
+# Task runner config: can a 0.1 m uneven-terrain model (NO height scan / raycast) walk on 0.2 m uneven terrain?
+# Torque control, knee 112 Nm / 12.57 rad/s, lin_vel_x 0.0-1.0 m/s (same as the 0.1 m training).
+#
+# Usage:
+#   python scripts/rsl_rl/task_runner.py --config scripts/rsl_rl/task_runner_config_uneven20cm_from10cm.yaml --dry-run
+#   python scripts/rsl_rl/task_runner.py --config scripts/rsl_rl/task_runner_config_uneven20cm_from10cm.yaml
+#
+#   [0] uneven20cm_from10cm  Isaac-Velocity-Uneven20cm-K1-v0
+#       <- most trained 0.1 m uneven torque checkpoint without height scan (112 / 12.57).
+#          Currently: vast_results/vast_20261204/k1_uneven_ds01_init_vs_scan/
+#                     2026-12-03_22-46-23_uneven10cm_from_flat_eff112_vel12p57/model_7999.pt
+#          (flat 07-19_03-39-09/model_5000 -> 0.1 m uneven +3000 it). Resumed runs keep the iteration
+#          counter, so this stage ends at model_10998.
+
+base:
+  python_command: "auto"
+  train_script: "scripts/rsl_rl/train.py"
+  num_envs: 4096
+  headless: true
+  experiment_name: "k1_uneven_ds01_curriculum"
+  run_name_format: "{task}_eff{effort}_vel{velocity}"
+  extra_args: []
+  override_mode: "patched_register"
+  patch_sim_limits: true
+  task_runner_log_dir: "logs/task_runner"
+  skip_completed: true
+  ignore_completed: false
+  completed_indexes_file: null
+  index_ranges: null
+  execution_order: ascending
+  resume: false
+  load_run: null
+  checkpoint: null
+
+sweep:
+  tasks:
+    - name: uneven20cm_from10cm
+      task: "Isaac-Velocity-Uneven20cm-K1-v0"   # max undulation 0.2 m, bump spacing 0.1 m, no height scan
+      max_iterations: 3000
+      checkpoint_search:
+        dirs:
+          - "logs/rsl_rl/k1_uneven_ds01_init_vs_scan"
+          - "vast_results/vast_20261204/k1_uneven_ds01_init_vs_scan"
+          - "logs/rsl_rl/k1_uneven_ds01_vel_check"
+          - "logs/rsl_rl/k1_uneven_ds01"
+        action_term: "joint_effort"
+        actuator:
+          stiffness: 0.0
+          damping: 0.0
+        match_limits: true
+        env_params:
+          max_terrain_height: 0.1
+          terrain_downsampled_scale: 0.1
+          use_height_scan_obs: false
+          observations.policy.height_scan: null
+      # skip when no matching 0.1 m checkpoint exists (do not silently train from scratch)
+      if_no_checkpoint: block
+
+  chain_resume: false
+
+  joint_keys:
+    - ".*_Knee_Pitch"
+
+  effort_limit:
+    values: [112]
+
+  velocity_limit:
+    values: [12.57]

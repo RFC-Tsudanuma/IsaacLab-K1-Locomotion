@@ -10,6 +10,10 @@ from __future__ import annotations
 import torch
 from typing import TYPE_CHECKING
 
+from isaaclab.managers import SceneEntityCfg
+
+from .rewards import ground_height_from_scanner
+
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
 
@@ -60,6 +64,22 @@ def time_after_ball_contact(
     return (first_contact_time >= 0) & (elapsed > time_after_contact)
 
 
+def root_height_below_minimum_terrain(
+    env: ManagerBasedRLEnv,
+    minimum_height: float,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    sensor_cfg: SceneEntityCfg = SceneEntityCfg("height_scanner"),
+) -> torch.Tensor:
+    """胴体直下の地面 (RayCaster ヒット平均) からの相対高さが ``minimum_height`` 未満なら終了する。
+
+    ``mdp.root_height_below_minimum`` はワールド z で判定するため不整地では使えない。その不整地版。
+    """
+    asset = env.scene[asset_cfg.name]
+    ground = ground_height_from_scanner(env, sensor_cfg, reduce="mean")
+    return (asset.data.root_pos_w[:, 2] - ground) < minimum_height
+
+
 __all__ = [
     "time_after_ball_contact",
+    "root_height_below_minimum_terrain",
 ]

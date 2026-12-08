@@ -1,0 +1,49 @@
+# Task runner config: verification of walking speed on uneven terrain (torque control, 112 Nm / 12.57 rad/s)
+#
+# Usage:
+#   python scripts/rsl_rl/task_runner.py --config scripts/rsl_rl/task_runner_config_uneven_vel_check.yaml --dry-run
+#   python scripts/rsl_rl/task_runner.py --config scripts/rsl_rl/task_runner_config_uneven_vel_check.yaml
+#
+# Stages run back-to-back, each trained from scratch (no checkpoint is carried over):
+#   [0] uneven10cm       max undulation 0.1 m, lin_vel_x 0.0-1.0 m/s
+#   [1] uneven30cm_vx04  max undulation 0.3 m, lin_vel_x 0.0-0.4 m/s
+
+base:
+  python_command: "auto"
+  train_script: "scripts/rsl_rl/train.py"
+  num_envs: 4096
+  headless: true
+  experiment_name: "k1_uneven_ds01_vel_check"
+  run_name_format: "{task}_eff{effort}_vel{velocity}_scratch"
+  extra_args: []
+  override_mode: "patched_register"
+  patch_sim_limits: true
+  task_runner_log_dir: "logs/task_runner"
+  skip_completed: true
+  ignore_completed: false
+  completed_indexes_file: null
+  index_ranges: null
+  resume: false
+  load_run: null
+  checkpoint: null
+
+sweep:
+  tasks:
+    - name: uneven10cm
+      task: "Isaac-Velocity-Uneven10cm-K1-v0"
+      max_iterations: 3000
+    - name: uneven30cm_vx04
+      task: "Isaac-Velocity-Uneven30cm-Vx04-K1-v0"
+      max_iterations: 3000
+
+  # false: every stage starts from scratch
+  chain_resume: false
+
+  joint_keys:
+    - ".*_Knee_Pitch"
+
+  effort_limit:
+    values: [112]
+
+  velocity_limit:
+    values: [12.57]

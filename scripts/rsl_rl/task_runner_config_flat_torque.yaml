@@ -1,0 +1,58 @@
+# Task runner config: K1 flat-terrain TORQUE-control training for every knee effort/velocity limit combo.
+# No height scan / LiDAR observation (the real K1 has none). Each combo is trained from scratch.
+#
+# Usage:
+#   python scripts/rsl_rl/task_runner.py --config scripts/rsl_rl/task_runner_config_flat_torque.yaml --dry-run
+#   python scripts/rsl_rl/task_runner.py --config scripts/rsl_rl/task_runner_config_flat_torque.yaml
+#   (only some combos: add --index-ranges 0-3; the indexes are printed by --dry-run)
+#   (large limits first: add --execution-order descending; indexes stay unchanged)
+#   Descending: [20] 112/12.57, [19] 112/10, [18] 112/5, [17] 100/12.57, ... [0] 10/5.
+#   --start-index is still a minimum index filter, not an execution position.
+#
+# Runs are saved to a new experiment dir so that the old position-control runs in
+# k1_flat_knee_sweep (and its completed_indexes.json) do not interfere.
+
+base:
+  python_command: "auto"
+  train_script: "scripts/rsl_rl/train.py"
+  num_envs: 4096
+  headless: true
+  experiment_name: "k1_flat_torque_knee_sweep"
+  run_name_format: "{task}_knee_eff{effort}_vel{velocity}"
+  extra_args: []
+  override_mode: "patched_register"
+  patch_sim_limits: true
+  task_runner_log_dir: "logs/task_runner"
+  skip_completed: true
+  ignore_completed: false
+  completed_indexes_file: null
+  index_ranges: null
+  execution_order: ascending   # set descending here, or override with --execution-order descending
+  resume: false
+  load_run: null
+  checkpoint: null
+
+sweep:
+  tasks:
+    - name: flat
+      task: "Isaac-Velocity-Flat-K1-v0"   # JointEffortAction (torque control), knee stiffness/damping 0
+      # K1FlatPPORunnerCfg default is 20000; past flat torque runs walked well at ~5000
+      max_iterations: 5000
+
+  chain_resume: false
+
+  joint_keys:
+    - ".*_Knee_Pitch"
+
+  # Same sweep as task_runner_config.yaml: effort 10, 20, 40, 60, ... up to the env default
+  effort_limit:
+    start: 10
+    first_step: 10
+    step_after_first: 20
+    end: default
+
+  # velocity 5, 10, ... up to the env default
+  velocity_limit:
+    start: 5
+    step: 5
+    end: default
