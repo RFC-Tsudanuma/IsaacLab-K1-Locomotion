@@ -1,10 +1,64 @@
 # best_gating — 歩行 ⇄ その場回転 ゲーティング融合モデル
 
 `Isaac-Velocity-Flat-Gating` (`K1FlatGatingCfg` + `GatingPPO`) の凍結成果物。
-凍結 expert 2 本 (現行は `best_walk/model_64440.pt`, `best_turn/model_10000.pt`) とゲート MLP を
+凍結 expert 2 本 (現行は `best_walk/model_69437.pt`, `best_turn/model_10500.pt`) とゲート MLP を
 1 つの ONNX に融合してある (`scripts/rsl_rl/export_gating_policy.py`)。
 
-## 現行 (2026-11-21 採用、実機未検証)
+## 現行 (2026-12-09 採用、実機未検証)
+
+歩行 expert が人工芝世代 `best_walk/model_69437.pt` (地形 turf・位相周波数の前進加算
+`forward_gain 0.5` の max 合成・摩擦上限 2.0・パワー仕上げ) に差し替わったのに合わせ、
+**回転 expert (pivot) とゲートの両方を再学習**した。学習環境の摩擦 DR も歩行と同じ
+U(0.3, 2.0) per_env に揃えてある (`K1FlatGatingCfg.__post_init__`)。位相周波数の前進加算と
+歩行側の報酬変更は `K1FlatTransitionCfg` が `walk_ref = K1FlatStancePlaneWideCfg()` から
+取り込むので自動追従する (手当てが要ったのは摩擦の上限値だけ)。
+
+| | |
+|---|---|
+| 融合 ONNX | `gating_2500_walk69437_turn10500.onnx` |
+| ゲート重み | `model_2500.pt` (`2026-12-08_20-33-36_gate_v9_walk69437_turn10500`、スクラッチ 2 GPU × 2048 env、3000 it 回して **it2500 を採用**) |
+| 凍結 expert | `best_walk/model_69437.pt` + `best_turn/model_10500.pt` (**両方新しい**) |
+| 検証 | torch 等価性 `max|Δaction| = 1.57e-05` (64 乱数入力) / mode=0 vs `best_walk/policy.onnx` `≤ 1.20e-04`・mode=1 vs `best_turn/policy.onnx` `≤ 1.60e-04` (実ロールアウトで w が自モードに飽和したサンプル、`scripts/rsl_rl/check_gating_onnx.py`) |
+| 旧ゲート | `old/model_2999_walk64440_turn10000.pt` + `old/gating_2999_walk64440_turn10000.onnx` |
+| 学習ログ | `scripts/rsl_rl/gate_v9_nohup.log` / pivot 側は `turnfast_v3_nohup.log` |
+
+学習終了時 (it2999): `Gate/turn_weight_in_turn` 0.787、`in_walk` 0.040、`mismatch_frac` 3e-4、
+`transition_s` 0.109、`turn_success_rate` 0.924、転倒終了 16.1 %。
+
+### 採用 checkpoint を 2999 にしない理由
+
+末期 (2800 → 2999) で回転中の歩行混合が増え、pivot が一段遅くなった個体に落ちている。
+凍結 expert を新しい方 (walk 69437 + turn 10500) で固定し、ゲートだけ入れ替えた比較
+(`eval_pivot_overhead.py`、1024 env・中央値・exit 5°・seed 0、合計時間 / turn 中の転倒率):
+
+| 条件 | 旧ゲート v8 据え置き | v9 it2000 | **v9 it2500 (採用)** | v9 it2999 |
+|---|---|---|---|---|
+| 停止 180° | 1.14 s / 0.59 % | 1.10 s / 0.59 % | 1.12 s / 0.88 % | 1.18 s / 0.49 % |
+| 前進 1.0 180° | 1.06 s / 0.49 % | 1.06 s / 0.20 % | 1.10 s / 0.29 % | 1.24 s / 0.49 % |
+| 前進 2.0 180° | 1.04 s / 0.29 % | 1.08 s / 0.49 % | 1.04 s / 0.49 % | 1.28 s / 0.59 % |
+| 前進 2.0 120° | 0.68 s / 0.39 % | 0.76 s / 0.29 % | **0.66 s** / 0.49 % | 0.82 s / 0.59 % |
+| 横 1.9 180° | 1.34 s / 0.10 % | 1.12 s / 0.59 % | **1.16 s** / 0.29 % | 1.50 s / 0.29 % |
+| 横 1.9 120° | 0.88 s / 0.20 % | 0.86 s / 0.10 % | 0.88 s / 0.10 % | 1.14 s / 0.10 % |
+
+it2999 は全条件で旧ゲートより 0.04〜0.26 s 遅い。it2500 は旧ゲート比で 4 条件改善 /
+2 条件同等 / 1 条件 +0.04 s、特に横 1.9 からの 180° が -0.18 s。転倒差は全て 1〜9/1024 の
+ノイズ帯。it2000 も同等だが横 180° の転倒だけ 0.59 % と他候補の 2 倍なので 2500 を採った。
+**旧ゲート据え置きでも性能はほぼ同じ**だが、v8 は walk 64440 + turn 10000 を凍結して
+学習しており現行 expert と分布が違うため、同分布で学習した v9 を採る。
+
+**C++ 側の注意 (この世代で変わった点)**: 歩容位相の周波数に**前進加算**が入り、横加算との
+合成が max になった。
+`freq = base(||cmd||) + max(0.5 · max(|vx| - 1.5, 0), 0.75 · max(|vy| - 0.5, 0))`
+(`best_walk/README.md` 参照)。booster_k1_locomotion 側は 04f88c2 で対応済みで、
+デプロイは `phase_freq_forward_gain:=0.5` / `phase_freq_lateral_gain:=0.75` /
+`phase_freq_low_hz:=1.8` で起動すること。turn 中は cmd = 0 なので 1.8 Hz のまま。
+
+**計測時の落とし穴**: `eval_pivot_overhead.py` の `runner.load()` に `map_location` が
+無く、`--device cuda:1` だとゲートの重みが無言で読まれず**未学習ゲート
+(w = sigmoid(±4) = 0.982 固定) を測ってしまう** (2026-12-09 に踏んで修正済み)。
+`turn 中の w` がどの条件でも 0.982 ぴったりならこれ。
+
+## 旧現行 (2026-11-21 採用、実機未検証)
 
 歩行 expert が摩擦 DR 拡張版 R9 (`best_walk/model_64440.pt`、摩擦 U(0.3, 3.0) per_env +
 遊脚クリアランス罰) に差し替わったのに合わせ、**回転 expert とゲートの両方を再学習**した。
@@ -58,7 +112,7 @@
 **停止せずに 180° 反転する用途で 0.5 % が許容できないなら、先に減速してから pivot すること**
 (停止スタートなら 0.20 %)。
 
-## 旧現行 (2026-11-16 採用)
+## 旧々現行 (2026-11-16 採用)
 
 歩行 expert を横移動拡張版 (`best_walk/model_56444.pt`、y ±1.9 m/s) に差し替えたのに合わせ、ゲートをスクラッチで再学習した。
 
@@ -87,7 +141,7 @@ pivot 計測 (`eval_pivot_overhead.py`、新歩行 56444 + 回転 9000、合計�
 横移動からの進入 (`--entry-vy`、120°、2048 env、旧 / 新): 横 1.0 m/s で 1.04 s / 0.15 % → 1.06 s / 0.05 %、
 横 1.9 m/s で 0.86 s / 2.93 % → 0.96 s / 2.05 %。横 1.9 からの進入は新旧とも 2 % 台で転ぶ (回転 expert は横進入を学習していない)。
 
-## 旧々現行 (2026-11-06 採用)
+## 旧々々現行 (2026-11-06 採用)
 
 | | |
 |---|---|
@@ -127,6 +181,8 @@ pivot 計測 (`eval_pivot_overhead.py`、新歩行 56444 + 回転 9000、合計�
 * 非アクティブ expert へのコマンド枠マスクはモデル内部で行う (C++ は 1 本の履歴を持てばよい)。
 * 歩容位相は歩行と同じマッピング (1.8 Hz @ ≤1.0 m/s → 2.0 Hz @ 1.8 m/s)。turn 中は cmd_xy=0 なので 1.8 Hz。
   C++ は `phase_freq_low_hz:=1.8` で起動すること (既定 1.5 は 2026-07 世代用)。
+  2026-12-09 世代からは前進・横の加算 (max 合成) も必要:
+  `phase_freq_forward_gain:=0.5` / `phase_freq_lateral_gain:=0.75` (上の「C++ 側の注意」参照)。
 * 位相ゼロ化: 学習は ||cmd|| < 0.05 (turn では |Δψ| < 9°)、C++ は 0.1 + 1 周期の graceful stop (従来どおり)。
 
 ## 学習時の要点

@@ -98,7 +98,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg):
 
     env = RslRlVecEnvWrapper(gym.make(args_cli.task, cfg=env_cfg), clip_actions=agent_cfg.clip_actions)
     runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
-    runner.load(args_cli.checkpoint, load_optimizer=False)
+    # map_location 必須: 既定 (None) だと checkpoint が保存時の GPU に載り、別 GPU で
+    # 評価するとゲートの重みが無言で読まれず「未学習ゲート (w = sigmoid(±4) = 0.982)」
+    # を測ってしまう (2026-12-09 に cuda:1 側の計測を全て取り直した)。
+    runner.load(args_cli.checkpoint, load_optimizer=False, map_location=agent_cfg.device)
     policy = runner.alg.act_inference
 
     raw = env.unwrapped
