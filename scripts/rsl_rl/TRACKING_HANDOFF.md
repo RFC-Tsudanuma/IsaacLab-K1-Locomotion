@@ -102,3 +102,8 @@ cp /abs/path/logs/rsl_rl/k1_tracking/<run>/model_1200.pt ../../frozen_policies/b
 - ωz のクランプを 2.0 にしても到達時間は縮まらない (waypoint v3)。
 - 検討中で未着手: 「粗い / 正確」の精度モード入力 (ブロック用は 0.3 m / 0.3 rad を最速で、セットプレー用は正確に)。
   動く目標・見つめる対象のカリキュラム。
+- **2026-12-09 追記: 採用は v16b model_1200** (`best_tracking/tracking_v16b_1200.onnx`、歩行 69437 + pivot 10500 + gate v9 2500、
+  地形 PLANE_TURF (人工芝、歩行 expert と同じ)、摩擦 U(0.3, 2.0) per_env、既定設定・seed 7)。立位 2 seed 平均 pose 99.88 % / 4.52 s / 転倒 0.18 %、
+  look 99.84 % / 4.13 s / 0.11 %。**教訓: 下位 expert が更新されたら摩擦だけでなく地形も揃える。** tracking env が PLANE_HEAVY (凹凸 30 %) のまま
+  だったとき v9 土台は転倒 1.2〜1.7 % (μ 2.0 で 3.7 %) に見えたが、人工芝では 0.15 % に戻った (歩行 69437 にとって HEAVY は分布外)。
+  v15b model_1499 (HEAVY で学習) も人工芝で pose 4.22 s / 0.15 % と速く、pose 優先の代替。経緯と全数値は `rl_traking.md` 2026-12-09 の節。

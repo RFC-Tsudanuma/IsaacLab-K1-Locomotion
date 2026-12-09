@@ -357,3 +357,80 @@ critic は同じ項をノイズ無しで。停滞したときだけ関節位置�
 - **採用: v14a model_1000** → `frozen_policies/best_tracking/{model_v14a_1000.pt, tracking_v14a_1000.onnx}` (torch–onnxruntime 差 3.4e-06)。
   実機リポジトリへの配備は未実施。実機側は融合 ONNX も `gating_2999_walk64440_turn10000.onnx` に差し替える必要がある (位相の式は 56444 と同じで C++ 変更なし)。
   評価ログ `scripts/rsl_rl/eval_tracking_v14*_s*.log`, `eval_tracking_v11a_1499_newenv_s*.log`。
+
+## 2026-11-24: v14a の「半身・横歩き」は局所最適か (結論: sim では全体最適、方策はこのまま)
+- 実機で前進時に体を半身にして横・斜めに歩く (ユーザー観察。転倒はほぼ無くなった)。
+- 計測 1 (立位、walk 中・ゴール 1 m 以上、v14a / v14b): 正面 ±15° の指令は 12 / 14 %、|vy| > 1.0 が 51 / 50 %、後退 18 / 17 %、
+  指令の向きは 0〜90° にほぼ一様。seed の違う 2 本が同じ戦略 → 偶然の局所最適ではない。
+- 計測 2 (歩行スタックに一定指令、立位から 3 s、512 env、押しなし): 3 s の移動距離 前進 (2.0, 0) 4.18 m / 真横 (0, 1.9) 4.22 /
+  斜め (1.0, 1.7) 4.64 / (2.0, 1.0) 4.53。立ち上がり 1 s は前進 0.66 m 対 横・斜め 0.97〜1.00 m。定常は斜め角で 1.86 m/s。
+  → sim では前進が最速ではなく、体を回さず横・斜めに出るのが最速到達の正解。報酬 (path_progress) は体の向きを見ないので当然そうなる。
+- 残る論点は sim-real の差のみ。実機の横・斜めが sim より遅ければ直すのは歩行 expert 側 (sim の横速度を実機に合わせる) で、tracking の報酬ではない。
+  確認法: 実機で前進 2.0 / 真横 1.9 / 斜め (1.0, 1.7) を 3 s 出して距離を比べる。ユーザー判断 (2026-11-24): 一旦このまま運用。
+- 計測スクリプトはコミットしていない (scratch)。再現は eval_tracking.py の骨格に low.command / root_lin_vel_b の集計を足すだけ。
+
+## 2026-12-09: 融合ゲート v9 (walk 69437 + pivot 10500 + gate 2500、摩擦 U(0.3, 2.0)) 上で v15 を再学習
+- 依頼: ゲート担当セッション (ユーザー指示「融合ゲートの学習が終わったら経路追従セッションに再学習の依頼を出して」)。
+  環境は親 `K1FlatGatingCfg` から摩擦 U(0.3, 2.0) per_env と前進位相加算 (forward_gain 0.5) を自動で継承、tracking 側の変更なし。
+- 学習: 1 GPU × 4096 env × 1500 iter を 2 seed 並走 (v15a seed 1 / GPU0、v15b seed 7 / GPU1、2 本同時で約 12 s/iter、4.2 h)。
+  `k1_tracking/2026-12-09_03-06-06_tracking_v15a_walk69437_seed1`、`2026-12-09_03-06-16_tracking_v15b_walk69437_seed7`。
+- 評価 (立位、2048 env × 4000 step、seed 123 / 7 の平均。pose 到達 / 到達時間 / 転倒、look 同):
+
+  | | pose | look |
+  |---|---|---|
+  | v14a model_1000 (v8 土台、2026-11-21 の値) | 99.54 % / 4.55 s / 0.48 % | 99.69 % / 4.38 s / 0.45 % |
+  | v14a model_1000 を v9 土台に載せたもの (seed 123) | 98.25 % / 4.68 s / 2.05 % | 98.41 % / 4.47 s / 1.39 % |
+  | v15a model_1499 | 98.49 % / 4.54 s / 1.73 % | 99.03 % / 4.29 s / 1.36 % |
+  | v15b model_1000 | 98.89 % / 4.39 s / 1.24 % | 98.73 % / 4.45 s / 1.25 % |
+  | v15b model_1200 | 98.84 % / 4.30 s / 1.39 % | 98.89 % / 4.42 s / 1.00 % |
+  | **v15b model_1499 (採用)** | 98.79 % / 4.32 s / 1.34 % | 99.05 % / 4.44 s / 1.03 % |
+
+- 転倒増の切り分け (v15b 1499 と、旧土台 = walk 64440 / turn 10000 / gate 2999 / forward_gain 0 に載せた v14a 1000、seed 123、全体の転倒率):
+  押し外乱なしでも 1.2〜1.3 % → 外乱が原因ではない。摩擦固定: μ 0.3 で v9 13.5 % / v8 20.5 % (崖は両方にあり v9 の方が良い)、
+  μ 0.45 で **1.6 % / 0.65 %**、μ 0.8 で 0.56 % / —、μ 2.0 で **3.7 % / 0.70 %**。学習分布 U(0.3, 2.0) では 1.2 % / 0.51 %。
+  → v9 土台 (歩行 69437 または pivot 10500 + gate 2500) は中摩擦 (0.45) と高摩擦 (2.0) で tracking の動き (高速の横・斜め・後退) 中に
+  転びやすい。上位方策の再学習では取り戻せない (v15 の学習中転倒終了も 5.8〜7.4 %、v14a は 4.1 %)。歩行 expert 側の課題として報告。
+- v15b は pivot 時間 0.2 % (pose) と v14a (1.0 %) よりさらに pivot を使わない。切替 0.13 / ep。
+- 採用: v15b model_1499 → `frozen_policies/best_tracking/{model_v15b_1499.pt, tracking_v15b_1499.onnx}` (torch–onnxruntime 差 3.9e-06)。
+  v9 既定の実機では v14a (1.7 %) より良いので差し替えるが、v8 土台の v14a (0.5 %) には転倒で劣る。
+  実機側: `assets/k1_tracking_2026-12-09_v15b_1499.onnx`、launch 既定 (sim / deploy) 差し替え、README 経路追従節更新。
+- 評価スクリプトの修正: `eval_tracking.py` / `eval_velocity_tracking.py` / `eval_neck.py` / `eval_waypoint_falls.py` の `runner.load` に
+  `map_location=agent_cfg.device` を追加 (別 GPU で評価すると重みが無言で読まれず未学習方策を測るバグ。ゲート担当が eval_pivot_overhead.py で踏んだ)。
+- 評価ログ `scripts/rsl_rl/eval_tracking_v15*_*.log`、`eval_tracking_v14a_1000_newstack*_s123.log`、`eval_tracking_v14a_1000_oldstack_*_s123.log`。
+  旧土台での評価は hydra で `agent.policy.gate_checkpoint=… agent.policy.gate_policy.expert_checkpoints.walk=… .turn=…
+  env.observations.policy.gait_phase.params.forward_gain=0.0 env.observations.critic.gait_phase.params.forward_gain=0.0` を渡す。
+- **原因判明 (同日、ゲート担当の切り分け): 地形の不一致。** 歩行 69437 は人工芝 PLANE_TURF (凹凸 10 % × 0.5〜2 cm) で学習、tracking env は
+  PLANE_HEAVY (凹凸 30 % × 1〜4 cm) を明示的に上書きしていた。歩行単体でも HEAVY × μ 2.0 × 横 1.9 で 69437 は 3.9 % 転倒 (64440 は 0 %)、
+  人工芝なら両世代 0〜0.05 %。pivot / ゲート (v9) は人工芝で v8 と同等以上なので土台は作り直さない (best_gating/README.md「地形の不整合」節、b5db54c)。
+- tracking env の地形を PLANE_TURF に揃えて (tracking_env_cfg.py) 学習なしで再評価 (立位、2048 env × 4000 step、seed 123、全体 到達 / 転倒):
+
+  | 地形 turf | v15b 1499 (v9 土台) | v14a 1000 (v8 土台) |
+  |---|---|---|
+  | μ U(0.3, 2.0) | **99.82 % / 0.16 %** (pose 4.20 s、look 4.26 s) | 99.68 % / 0.31 % (pose 4.49 s) |
+  | μ 0.45 固定 | 99.88 % / 0.09 % | 99.66 % / 0.38 % |
+  | μ 2.0 固定 | 99.35 % / 0.65 % | 99.73 % / 0.18 % |
+
+  HEAVY で見えた v9 の転倒増 (μ DR 1.2 %、μ 0.45 1.6 %) は人工芝では消え、むしろ v8 より良い。μ 2.0 だけ v9 が 0.5 pt 多い (残る小差)。
+  v15b は HEAVY で学習したにもかかわらず人工芝で pose 4.20 s と最速。
+- 次: 地形を揃えた env で v16 (seed 1 / 7) を再学習 (ユーザー方針「環境を揃えて再学習」)。v15b は配備候補として十分な性能。
+
+## 2026-12-09 (続き): 人工芝地形に揃えて v16 を再学習 → v16b model_1200 を採用
+- 学習: `Isaac-Tracking-K1-v0` (地形 PLANE_TURF、摩擦 U(0.3, 2.0) per_env、他は既定)、1 GPU × 4096 env × 1500 iter × 2 seed 並走 (約 8.2 s/iter、3.4 h)。
+  `k1_tracking/2026-12-09_11-41-*_tracking_v16a_turf_seed1`、`*_tracking_v16b_turf_seed7`。
+- 評価 (立位、人工芝、2048 env × 4000 step、seed 123 / 7 平均。pose 到達 / 時間 / 転倒、look 同):
+
+  | | pose | look |
+  |---|---|---|
+  | v15b model_1499 (凹凸 30 % で学習、人工芝で評価) | 99.89 % / **4.22 s** / 0.15 % | 99.68 % / 4.30 s / 0.18 % |
+  | v16a model_1200 | 99.69 % / 4.51 s / 0.32 % | 99.76 % / 4.12 s / 0.11 % |
+  | v16a model_1499 | 99.69 % / 4.55 s / 0.31 % | 99.83 % / 4.18 s / 0.15 % |
+  | **v16b model_1200 (採用)** | 99.88 % / 4.52 s / 0.18 % | **99.84 % / 4.13 s / 0.11 %** |
+  | v16b model_1499 | 99.79 % / 4.48 s / 0.23 % | 99.85 % / 4.10 s / 0.11 % |
+  | 参考 v14a model_1000 (v8 土台、人工芝、seed 123) | 99.66 % / 4.49 s / 0.32 % | 99.71 % / 4.31 s / 0.29 % |
+
+- 読み: 到達・転倒は全候補が基準 (≥ 99.5 %、≤ 0.2〜0.3 %) 内でノイズ帯。差は到達時間の性格:
+  v15b (seed 7、pivot 0.2 % / 切替 0.13 / ep) は pose が 0.3 s 速く、v16 (pivot 1.0〜1.2 % / 切替 0.8〜0.95、v14a と同じ戦略) は look が 0.17 s 速い。
+  学習環境が配備地形と一致する v16b model_1200 を採用 (ユーザー方針「環境を揃えて再学習」)。pose の速さを優先するなら v15b model_1499 が代替
+  (`best_tracking/` に両方置いた)。
+- 書き出し: `best_tracking/{model_v16b_1200.pt, tracking_v16b_1200.onnx}` (torch–onnxruntime 差 1.6e-06)。実機: `assets/k1_tracking_2026-12-09_v16b_1200.onnx`。
+- 評価ログ `scripts/rsl_rl/eval_tracking_v16*_s*.log`、`eval_tracking_v15b_1499_turf*_s*.log`、`eval_tracking_v14a_1000_oldstack_turf*_s123.log`。

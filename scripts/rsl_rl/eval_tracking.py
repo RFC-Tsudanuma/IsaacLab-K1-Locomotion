@@ -98,7 +98,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
     resume_path = retrieve_file_path(args_cli.checkpoint)
     env = RslRlVecEnvWrapper(gym.make(args_cli.task, cfg=env_cfg), clip_actions=agent_cfg.clip_actions)
     runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
-    runner.load(resume_path)
+    runner.load(resume_path, load_optimizer=False, map_location=agent_cfg.device)
     policy = runner.alg.act_inference
     raw_env = env.unwrapped
     goal = raw_env.command_manager.get_term("tracking")

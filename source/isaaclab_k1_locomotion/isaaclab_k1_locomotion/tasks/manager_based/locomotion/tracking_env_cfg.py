@@ -27,7 +27,7 @@ from isaaclab.managers import RewardTermCfg as RewTerm
 from isaaclab.utils import configclass
 from isaaclab.utils.noise import AdditiveUniformNoiseCfg as Unoise
 
-from .flat_env_cfg import PLANE_HEAVY_TERRAIN_CFG, K1FlatGatingCfg, K1FlatTransitionObservationsCfg
+from .flat_env_cfg import PLANE_TURF_TERRAIN_CFG, K1FlatGatingCfg, K1FlatTransitionObservationsCfg
 from .mdp.tracking import (
     TRACK_ACTION_DIM,
     ExternalTransitionCommandCfg,
@@ -142,8 +142,10 @@ class K1TrackingEnvCfg(K1FlatGatingCfg):
         # 摩擦 DR は親 (K1FlatGatingCfg) の U(0.3, 3.0) per_env をそのまま使う (2026-11-21):
         # 凍結する歩行 expert (best_walk/model_64440) と同じ分布。2026-11-19 の (0.2, 3.0) 上書きは撤去。
 
-        # 経路は最長 5 セグメント × 2 m なので平面の縁を広げる
-        self.scene.terrain.terrain_generator = PLANE_HEAVY_TERRAIN_CFG.replace(border_width=15.0)
+        # 経路は最長 5 セグメント × 2 m なので平面の縁を広げる。地形は歩行 expert (model_69437) の学習地形
+        # PLANE_TURF (人工芝: 凹凸 10% × 0.5〜2 cm) に揃える (2026-12-09)。それまでの PLANE_HEAVY (凹凸 30% × 1〜4 cm) は
+        # 69437 には分布外で、高摩擦 × 横移動の転倒 (μ 2.0 で 3.7 %) の原因だった (rl_traking.md 2026-12-09)
+        self.scene.terrain.terrain_generator = PLANE_TURF_TERRAIN_CFG.replace(border_width=15.0)
         self.episode_length_s = 20.0
 
 
