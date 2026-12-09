@@ -2313,8 +2313,13 @@ class K1FlatGatingCfg(K1FlatTransitionCfg):
         # U(0.6, 1.0)・shape ごとのままだと、低摩擦/高摩擦でのゲートの振る舞いも
         # 「両足とも滑る床」も学習に出てこない (mdp.randomize_floor_friction の docstring 参照)。
         # 2026-12-08: 歩行 expert が model_69437 (人工芝世代) になり上限が 3.0 → 2.0 に
-        # 縮小されたので追従する。地形は PLANE_HEAVY 据え置き (歩行側は turf = 平面 0.9 /
-        # 凹凸 10% でより平坦。凹凸 30% のまま回すのは保守側なので歴代ゲートと同じにする)。
+        # 縮小されたので追従する。
+        # 地形も歩行 expert と同じ人工芝 (平面 0.9 / 凹凸 10% × 0.5〜2 cm) に揃える (2026-12-09)。
+        # 12-08 は「凹凸 30% × 1〜4 cm のままが保守側」として PLANE_HEAVY を据え置いたが誤り:
+        # 凍結 expert を分布外に置くだけで、model_69437 は凹凸 30% × μ2.0 の横 1.9 m/s で
+        # 15 s に 3.9 % 転ぶ (人工芝なら 0 %、model_64440 は凹凸 30% でも 0 %)。
+        # best_gating/README.md「地形の不整合」節。
+        self.scene.terrain.terrain_generator = PLANE_TURF_TERRAIN_CFG
         self.events.physics_material.func = randomize_floor_friction
         self.events.physics_material.params.update(
             {
