@@ -44,7 +44,7 @@ from isaaclab.utils import configclass
 import isaaclab_tasks.manager_based.locomotion.velocity.mdp as mdp
 
 from .dribble_env_cfg import K1DribbleSceneCfg
-from .flat_env_cfg import PLANE_HEAVY_TERRAIN_CFG, K1FlatObservationsCfg, K1FlatStancePlanePolishCfg
+from .flat_env_cfg import PLANE_TURF_TERRAIN_CFG, K1FlatObservationsCfg, K1FlatStancePlanePolishCfg
 from .rough_env_cfg import K1CriticCfg, K1PolicyCfg
 from .velocity_env_cfg import ActionsCfg
 from .mdp.events import randomize_floor_friction
@@ -181,7 +181,8 @@ class K1BlockCommandsCfg:
 class K1BlockRewardsCfg:
     """阻止タスクの報酬 (歩行用の報酬は継承しない)。値は RewardManager が dt (0.02) を掛ける。
 
-    既定値は best_block (f1 model_23400、2026-11-20、b5@20800 を歩行 expert R9 model_64440 + 摩擦 U(0.3, 3.0) env ごとで再学習) の学習設定。
+    既定値は best_block (g2 model_24000、2026-12-10、f1@23400 を歩行 expert model_69437 (人工芝・摩擦 U(0.3, 2.0) env ごと・前進加算 0.5) 上で
+    再学習) の学習設定。報酬の重みは f1 (2026-11-20) から変えていない。
     """
 
     # 主目的: 阻止 (+2 実効) / 失点 (−4 実効)。転倒も失点と同程度に罰する。
@@ -237,12 +238,12 @@ class K1BlockEnvCfg(K1FlatStancePlanePolishCfg):
         # 止めてから 3 s 立ち続けて阻止 (2.5 → 3.0 s、2026-11-19 ユーザー指示: 止めた直後の転倒を減らす)
         self.commands.ball_launch.resolve_hold_s = 3.0
 
-        # 足の摩擦 DR: 歩行 expert R9 (best_walk model_64440) の学習と同じ U(0.3, 3.0) を床 (env) ごとに 1 つ引く
-        # (2026-11-20 ユーザー指示。b5 までは U(0.15, 3.0) を shape ごと = 両足とも滑る床がほぼ出なかった)。
-        # 地形 1.0 × multiply なので実効値そのまま
+        # 足の摩擦 DR: 歩行 expert の学習と同じ範囲を床 (env) ごとに 1 つ引く (2026-11-20 ユーザー指示。b5 までは
+        # U(0.15, 3.0) を shape ごと = 両足とも滑る床がほぼ出なかった)。R9 model_64440 の U(0.3, 3.0) から、
+        # 人工芝世代 model_69437 の U(0.3, 2.0) に合わせた (2026-12-09)。地形 1.0 × multiply なので実効値そのまま
         self.events.physics_material.func = randomize_floor_friction
         self.events.physics_material.params.update(
-            {"static_friction_range": (0.3, 3.0), "dynamic_friction_range": (0.3, 3.0),
+            {"static_friction_range": (0.3, 2.0), "dynamic_friction_range": (0.3, 2.0),
              "per_env": True, "log_uniform": False}
         )
 
@@ -263,8 +264,10 @@ class K1BlockEnvCfg(K1FlatStancePlanePolishCfg):
             "pitch": (-0.02, 0.02),
         }
 
-        # ボールは最長 12 m 先から来て弾かれて飛ぶので平面の縁を広げる (env 間の衝突は filter_collisions で切れている)
-        self.scene.terrain.terrain_generator = PLANE_HEAVY_TERRAIN_CFG.replace(border_width=15.0)
+        # ボールは最長 12 m 先から来て弾かれて飛ぶので平面の縁を広げる (env 間の衝突は filter_collisions で切れている)。
+        # 地形は歩行 expert (model_69437) の学習地形 PLANE_TURF (人工芝: 凹凸 10% × 0.5〜2 cm) に揃える (2026-12-09)。
+        # それまでの PLANE_HEAVY (凹凸 30% × 1〜4 cm) は 69437 には分布外で、経路追従で転倒 1.2〜3.7 % の原因になった (rl_traking.md)
+        self.scene.terrain.terrain_generator = PLANE_TURF_TERRAIN_CFG.replace(border_width=15.0)
 
         # 到達 (12 m を 4 m/s、減衰 0.1 で ≈ 3.6 s) + 阻止保持 3 s + 余裕。阻止・失点で早期終了するので大半はこれより短い。
         self.episode_length_s = 10.5
@@ -294,7 +297,9 @@ class K1BlockEnvCfg_PLAY(K1BlockEnvCfg):
 class K1BlockFastLateralEnvCfg(K1BlockEnvCfg):
     def __post_init__(self):
         super().__post_init__()
-        fast = {"low_speed": 1.0, "high_speed": 1.8, "low_freq": 1.8, "high_freq": 2.0, "lateral_low": 0.5, "lateral_gain": 0.75}
+        # forward_low / forward_gain は model_69437 世代 (2026-12-08) の前進加算。合成は max(前進, 横) (flat_env_cfg.py の Wide cfg 参照)
+        fast = {"low_speed": 1.0, "high_speed": 1.8, "low_freq": 1.8, "high_freq": 2.0,
+                "lateral_low": 0.5, "lateral_gain": 0.75, "forward_low": 1.5, "forward_gain": 0.5}
         # 位相の積分は 1 step 内で最初に gait_phase を評価したグループの params で進む (policy が先頭) が、
         # 4 グループとも同じ値にして齟齬を無くす
         for group in (self.observations.policy, self.observations.critic, self.observations.block_policy, self.observations.block_critic):
